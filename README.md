@@ -1,211 +1,200 @@
-# EC-to-ggh — École Directe sur Google
+# EC-to-ggh — Audit complet du système
 
-EC-to-ggh relie un compte **École Directe** à ton **assistant Google**. Tu lui
-demandes ton emploi du temps, tes devoirs ou tes notes, et il te répond avec
-tes vraies données École Directe.
+> **Branche de documentation.** Le code audité est sur
+> [`main`](https://github.com/Nial-Techcom/EC-to-ggh/tree/main). Installation :
+> branche [`installation-serveur`](https://github.com/Nial-Techcom/EC-to-ggh/tree/installation-serveur).
+> Configuration Google : branche
+> [`configuration-google-skill`](https://github.com/Nial-Techcom/EC-to-ggh/tree/configuration-google-skill).
 
-> « Parler à EC to ggh. »  — « Bienvenue sur ton carnet École Directe. Que veux-tu savoir ? »
-> « Mon emploi du temps demain. »
-> — « Demain, tu as 3 cours, de 8 heures 10 à 17 heures. À 8 heures 10,
-> Pratique professionnelle en salle C305… »
+| | |
+| --- | --- |
+| Version auditée | `main` @ `78e9ee9` (release **v1.1.0**) |
+| Date | 9 décembre 2026 |
+| Périmètre | Code Python du dépôt, configuration Docker / Caddy, scripts `install.sh` et `update.sh`, dépendances, portes d'entrée Google (`/google/*`) |
+| Hors périmètre | Serveur de production réel, Zoraxy, box, comptes Google/Dialogflow, API École Directe (non officielle) |
 
-Le projet fonctionne **exactement comme [EC-to-Alexa](https://github.com/Nial-Techcom/EC-to-Alexa)** :
-même site pour créer son compte et connecter École Directe, même mémoire des
-questions de sécurité (QCM), mêmes phrases, mêmes tests. Seule la porte
-d'entrée change : Google au lieu d'Alexa (Alexa reste disponible en option).
+## Sommaire
 
-## Ce qu'il faut savoir sur Google
+1. [Résumé](#1-résumé)
+2. [Méthode](#2-méthode)
+3. [Architecture et surfaces d'attaque](#3-architecture-et-surfaces-dattaque)
+4. [Données personnelles](#4-données-personnelles)
+5. [Contrôles en place](#5-contrôles-en-place)
+6. [Constats](#6-constats)
+7. [Dépendances](#7-dépendances)
+8. [Tests](#8-tests)
+9. [Exploitation et sauvegardes](#9-exploitation-et-sauvegardes)
+10. [Recommandations](#10-recommandations)
+11. [Refaire l'audit](#11-refaire-laudit)
 
-Google a arrêté en juin 2023 les « Conversational Actions » (l'équivalent des
-skills Alexa sur « Ok Google »). EC-to-ggh propose donc trois portes d'entrée,
-toutes branchées sur le même serveur :
+---
 
-| Porte d'entrée | Conversation (« Que veux-tu savoir ? ») | Où |
+## 1. Résumé
+
+| Indicateur | Résultat |
+| --- | --- |
+| Tests automatiques | **103 / 103** réussis (Linux, Python 3.13 ; Windows PC304-14, Python 3.12) |
+| Analyse statique (bandit, hors tests) | **0** problème |
+| Dépendances vulnérables (pip-audit) | **7** avis sur `cryptography` 46.0.7 → **corrigé** (passage à `>=50,<52`) |
+| Constats | 0 critique · 0 élevé · **2 moyens** · **4 faibles** · 3 informatifs |
+| Corrigés pendant l'audit | 3 (dépendance, erreur 500 sur date invalide, préfixe de journal) |
+
+Conclusion : la base héritée d'EC-to-Alexa est solide (chiffrement, hachage,
+CSRF, CSP stricte, aucun JavaScript, conteneurs non-root). La couche Google
+ajoutée reste dans le même niveau d'exigence : clé aléatoire de 256 bits
+stockée hachée, isolation par compte, corps de requête bornés. Les points
+restants portent surtout sur l'exploitation (clé dans les URL, limite de
+débit commune aux serveurs de Google, délai Dialogflow).
+
+## 2. Méthode
+
+1. Lecture du code de tous les modules (`account_server.py`,
+   `oauth_server.py`, `application.py`, `google_assistant.py`,
+   `ecole_directe.py`, `alexa_verify.py`, `amazon_link.py`, `ui.py`) et de la
+   configuration (`Dockerfile`, `docker-compose.yml`, `Caddyfile*`,
+   `install.sh`, `update.sh`, `.env.example`, `.gitignore`).
+2. Analyse statique : `bandit -r . -x ./test_*.py`.
+3. Audit des dépendances : `pip-audit -r requirements.txt`.
+4. Exécution de la suite de tests sur deux systèmes.
+5. Essais ciblés sur les entrées Google : clé absente / fausse / révoquée,
+   formats Dialogflow ES et CX, dates invalides, phrases libres, corps trop
+   gros, mauvais `Content-Type`.
+
+## 3. Architecture et surfaces d'attaque
+
+```
+Internet ─HTTPS─▶ proxy (Zoraxy ou Caddy) ─▶ routeur Caddy
+                     ├─ /google/*, /oauth/*, /alexa ─▶ oauth_server.py (8001)
+                     └─ le reste ────────────────────▶ account_server.py (8000)
+                                      │
+                               SQLite (volume Docker) ── API École Directe
+```
+
+| Entrée | Authentification | Données renvoyées |
 | --- | --- | --- |
-| **Agent Dialogflow** (`/google/webhook`) | oui, comme la skill Alexa | simulateur Dialogflow, intégrations Dialogflow (web, Telegram, téléphonie…) |
-| **App Google Home / app Android perso** (`/google/ask`) | oui : l'app envoie la phrase, lit la réponse | ton téléphone, avec la synthèse vocale Android |
-| **Raccourci** (`/google/ask?format=text`) | une question par raccourci | routine Google Home, Raccourcis/Tasker, navigateur |
+| `GET/POST /` , `/login`, `/register` | aucune (publique) | formulaires |
+| `/dashboard`, `/simulate`, `/google/key`, … | cookie de session + jeton CSRF | données du compte connecté |
+| `POST /google/webhook` | clé Google (`Authorization: Bearer`) | réponse scolaire de l'élève de la clé |
+| `GET/POST /google/ask` | clé Google (en-tête ou `?key=`) | idem |
+| `POST /alexa` | signature Amazon + jeton OAuth (si Alexa activé) | idem |
+| `/oauth/*` | secret client OAuth (si Alexa activé) | jetons |
+| `/healthz` | aucune | état sans donnée personnelle |
 
-Le guide pas à pas est dans [`docs/GOOGLE.md`](./docs/GOOGLE.md).
+Sans `ALEXA_SKILL_ID`, `/alexa` et l'étape Alexa du site sont fermés.
 
-## Ce que tu peux demander
+## 4. Données personnelles
 
-| Tu dis | Réponse |
+| Donnée | Stockage | Commentaire |
+| --- | --- | --- |
+| E-mail du compte | clair | identifiant de connexion |
+| Mot de passe du site | PBKDF2-SHA256, 210 000 itérations, sel aléatoire | conforme aux recommandations actuelles |
+| Identifiants École Directe, appareil mémorisé | chiffrés Fernet (AES-128-CBC + HMAC) | clé dans `.env`, hors base |
+| Réponses QCM École Directe | HMAC-SHA256, clé dérivée du secret | jamais en clair |
+| **Clé Google** | empreinte SHA-256, une par compte | affichée une fois ; date de création et de dernier usage |
+| Sessions, CSRF, jetons OAuth/Alexa | empreinte SHA-256 | expiration en base |
+| Identifiant élève École Directe | clair | affiché sur le tableau de bord |
+| Journal d'audit | type d'événement + date | `google_key_created`, `google_key_revoked`, … |
+| Données scolaires | **jamais stockées** | lues à la demande |
+
+Droits des élèves : export JSON (`/account/export`, inclut l'état de la clé
+Google) et suppression du compte (cascade sur toutes les tables, dont
+`google_keys`).
+
+## 5. Contrôles en place
+
+| Domaine | Contrôle | Statut |
+| --- | --- | --- |
+| Authentification site | PBKDF2, limitation 5 essais/min par compte et 30/min par IP | ✅ |
+| Sessions | cookies `HttpOnly`, `Secure`, `SameSite=Lax`, 24 h | ✅ |
+| CSRF | jeton par session sur chaque formulaire | ✅ |
+| Navigateur | aucun JavaScript, CSP `default-src 'none'`, `nosniff`, `Referrer-Policy`, `no-store` | ✅ |
+| HTTPS | Let's Encrypt (Caddy/Zoraxy), HSTS 1 an en mode `caddy`, routeur interne TLS | ✅ |
+| Clé Google | `secrets.token_urlsafe(32)` (256 bits), préfixe `ecggh_`, longueur bornée, empreinte SHA-256, révocation et rotation immédiates | ✅ |
+| Isolation | chaque clé / session ne lit que le compte associé ; le moteur reçoit un `user_id`, jamais un identifiant venant de la requête | ✅ |
+| Entrées HTTP | `Content-Length` exact obligatoire, `Content-Type` vérifié, corps ≤ 32 Ko (site) / 128 Ko (webhooks), 64 Ko au proxy, question ≤ 500 caractères | ✅ |
+| Robustesse | toute exception renvoie une erreur JSON sans détail ; les regex de compréhension sont linéaires (pas de ReDoS) | ✅ |
+| Journaux | une ligne par requête Google/Alexa, sans clé, jeton ni donnée scolaire | ✅ |
+| Conteneurs | utilisateur `appuser` non-root, ports liés à `127.0.0.1` par défaut, données dans un volume | ✅ |
+| Secrets | `.env` et `dialogflow-agent/` (zip avec clé) ignorés par Git ; secrets générés par `openssl rand` | ✅ |
+| Mises à jour | `update.sh` : sauvegarde, `git pull --ff-only`, tests, redémarrage seulement si OK | ✅ |
+
+## 6. Constats
+
+Échelle : **Critique / Élevé / Moyen / Faible / Info**.
+
+| # | Gravité | Constat | Statut |
+| --- | --- | --- | --- |
+| A1 | Moyen | `cryptography` limitée à `<47` : la version installée (46.0.7) embarque un OpenSSL vulnérable (GHSA-537c-gmf6-5ccf) et un vérificateur X.509 affecté (PYSEC-2026-3552/3553/3554). `alexa_verify.py` vérifie des chaînes de certificats. | **Corrigé** : `cryptography>=50,<52` (commit `78e9ee9`), 103 tests OK avec 51.0.1. |
+| A2 | Moyen | `GET /google/ask?key=…` accepte la clé dans l'URL. Elle peut alors finir dans l'historique du navigateur, les favoris ou les journaux d'accès du proxy (Zoraxy). | **Ouvert, accepté** : nécessaire pour les outils sans en-têtes. Documenté : préférer `Authorization: Bearer`, désactiver les journaux d'URL du proxy, régénérer la clé en cas de doute. |
+| A3 | Faible | Une date Dialogflow hors limites (année géante) provoquait une erreur 500 (`OverflowError`). Pas de fuite, mais réponse d'erreur au lieu d'un repli. | **Corrigé** (`78e9ee9`) + test de non-régression. |
+| A4 | Faible | Limitation de débit par IP (60/min) sur `oauth_server`. Les webhooks Dialogflow de **tous** les élèves arrivent depuis les IP de Google : au-delà d'environ 60 questions/min cumulées, des requêtes légitimes seraient refusées (429). | **Ouvert** : sans impact à l'échelle d'une classe. À revoir si le nombre d'élèves augmente (limite par clé plutôt que par IP). |
+| A5 | Faible | Dialogflow ES attend le webhook 5 s, alors que le client École Directe a un délai de 6 s : une réponse lente d'École Directe donne `DEADLINE_EXCEEDED` côté Dialogflow. | **Ouvert** : documenté. Option : délai de 4 s pour les requêtes Google. |
+| A6 | Faible | Le webhook Google n'a pas de contrôle d'origine propre à Google (pas de signature comme Alexa) : la clé est le seul secret. | **Accepté** : clé de 256 bits, comparaison par empreinte, révocable. Dialogflow ne signe pas ses webhooks. |
+| A7 | Info | Préfixe de journal `[ec-to-alexa]` restant dans `account_server.py`. | **Corrigé** (`78e9ee9`). |
+| A8 | Info | Les noms internes (`ECO_TO_ALEXA_*`, `ec_to_alexa.sqlite3`, volume) sont hérités d'EC-to-Alexa. | **Accepté** : garde la compatibilité des sauvegardes et des scripts. |
+| A9 | Info | « Ok Google » sur enceinte Google/Nest impossible (arrêt des Conversational Actions, 2023). | Limite de la plateforme, documentée. |
+
+## 7. Dépendances
+
+| Paquet | Contrainte | Version testée | Statut |
+| --- | --- | --- | --- |
+| `cryptography` | `>=50,<52` | 51.0.1 | aucun avis connu |
+| `certifi` | `>=2024.2.2` | dernière | aucun avis connu |
+| `tzdata` | `>=2024.1` | dernière | aucun avis connu |
+| Image Docker | `python:3.12-slim` | — | reconstruite à chaque `update.sh` |
+
+Aucune autre dépendance : serveurs HTTP de la bibliothèque standard, pas de
+framework, pas de JavaScript.
+
+## 8. Tests
+
+| Fichier | Couvre |
 | --- | --- |
-| « Parler à EC to ggh », « bonjour » | Un message d'accueil, puis il attend ta question. |
-| « mon emploi du temps », « j'ai quoi demain », « j'ai cours lundi » | Les cours du jour demandé, avec l'heure, la matière, la salle et les cours annulés. |
-| « mon prochain cours » | La matière, l'heure, la salle et le professeur. |
-| « mes devoirs », « mes devoirs pour jeudi » | Le contenu de chaque devoir, par défaut pour le prochain jour de cours. |
-| « mes prochaines évaluations », « mes contrôles » | Les contrôles annoncés dans les 14 prochains jours. |
-| « mes notes » | Les dernières notes. |
-| « mes absences » | Absences, retards et ce qui n'est pas justifié. |
-| « mes messages » | Les nouveaux messages, avec l'expéditeur et l'objet. |
-| « aide » | La liste des questions possibles. |
-| « stop » | « À bientôt. » |
+| `test_google_assistant.py` | compréhension des phrases et des dates, Dialogflow ES/CX, clé Google (hachage, rotation, révocation), refus sans clé (401), `/google/ask` texte et JSON, date invalide |
+| `test_account_server.py` | parcours complet du site, QCM, CSRF, clé Google affichée une fois puis révocable, export/suppression, en-têtes de sécurité |
+| `test_application.py` | stockage, chiffrement, isolation, OAuth |
+| `test_alexa_verify.py`, `test_alexa_speech.py` | vérification Amazon, phrases lues |
+| `test_ecole_directe.py` | client École Directe simulé |
+| `test_security.py` | lecture bornée des corps, webhook Alexa fermé par défaut |
 
-Les dates comprises : aujourd'hui, demain, après-demain, un jour de la
-semaine (« jeudi », « lundi prochain »), « le 15/12 », « le 3 janvier ».
+Aucun test n'appelle le réseau : École Directe, Amazon et Google sont simulés.
 
-## Le site web
+## 9. Exploitation et sauvegardes
 
-Chaque élève utilise le site du serveur (par exemple `https://ec-to-ggh.mondomaine.fr`) :
+- Sauvegarde SQLite cohérente à chaque mise à jour (10 conservées), restauration documentée.
+- Le `.env` (clé de chiffrement) doit être sauvegardé **à part** : sans lui,
+  les liaisons École Directe sont perdues.
+- Les fichiers `backups/` et les zip d'agent Dialogflow contiennent des
+  données sensibles (respectivement données personnelles et clé Google).
+- Journaux : `docker compose logs oauth | grep ec-to-ggh`.
 
-1. **créer son compte EC-to-ggh** (e-mail et mot de passe propres au service) ;
-2. **connecter École Directe** : identifiants vérifiés puis chiffrés ; la
-   question de sécurité (QCM) s'affiche sur la page et sa réponse est
-   mémorisée **hachée**, pour y répondre seul la fois suivante ;
-3. **créer sa clé Google** : elle est affichée une seule fois et identifie
-   l'élève auprès du serveur (webhook Dialogflow, app, raccourci). Le tableau
-   de bord montre ensuite sa date de création et la dernière demande.
+## 10. Recommandations
 
-Le site propose aussi « Essayer sans enceinte », « Oublier ces réponses »,
-« Révoquer l'accès de Google », l'export JSON et la suppression du compte.
-
-## Installation rapide du serveur
-
-Même installation qu'EC-to-Alexa (Docker, Caddy ou Zoraxy, nom de domaine en HTTPS) :
-
-```bash
-git clone https://github.com/Nial-Techcom/EC-to-ggh.git
-cd EC-to-ggh
-./install.sh            # WITH_ALEXA=1 ./install.sh pour configurer aussi Alexa
-```
-
-Mises à jour : `./update.sh` (sauvegarde, `git pull`, tests, redémarrage).
-
-## Données conservées
-
-| Donnée | Forme dans la base |
+| Priorité | Action |
 | --- | --- |
-| E-mail du compte EC-to-ggh | en clair (identifiant de connexion) |
-| Mot de passe du site | haché (PBKDF2-SHA256, sel aléatoire) |
-| Identifiant et mot de passe École Directe, appareil mémorisé (UUID, `cn`/`cv`) | chiffrés (Fernet) |
-| Réponses aux questions de sécurité École Directe | hachées (HMAC-SHA256 avec clé secrète) |
-| Identifiant élève École Directe | en clair (affiché sur le tableau de bord) |
-| Clé Google, jetons de session, codes OAuth, jetons Alexa, jetons CSRF | empreinte SHA-256 seulement |
-| Compte Alexa lié (`amzn1.ask.account…`), date de liaison et de dernière demande | en clair |
-| Journal d'audit (création de compte, liaisons, QCM rempli automatiquement…) | type d'événement et date, sans contenu |
+| 1 | Garder `cryptography` à jour : lancer `pip-audit -r requirements.txt` avant chaque release. |
+| 2 | Utiliser l'en-tête `Authorization` partout ; réserver `?key=` aux outils qui n'ont pas d'en-têtes ; ne pas journaliser les URL complètes dans le proxy (A2). |
+| 3 | Si plus de ~30 élèves : limiter `/google/*` par clé plutôt que par IP (A4). |
+| 4 | Réduire le délai École Directe à 4 s pour les requêtes Google (A5). |
+| 5 | Activer HSTS dans Zoraxy en mode `router` (déjà actif en mode `caddy`). |
+| 6 | Refaire cet audit à chaque version majeure. |
 
-Les données scolaires (emploi du temps, notes, devoirs, messages) ne sont
-**jamais enregistrées** : elles sont lues à la demande auprès d'École Directe.
-La clé de chiffrement et de hachage (`ECO_TO_ALEXA_SECRET_KEY`) est dans
-`.env`, pas dans la base. Une sauvegarde de la base est faite à chaque mise à
-jour (`update.sh`, dossier `backups/`).
+## 11. Refaire l'audit
 
-## Architecture
-
-```
-                  Internet (HTTPS 443)
- Dialogflow · app Google Home · raccourci · navigateur ─▶ reverse proxy (Zoraxy, ou Caddy intégré)
-                                  │  certificat Let's Encrypt
-                                  ▼
-                        routeur interne (Caddy)
-                     ┌────────────┴─────────────┐
-  /google/*, /oauth/*, /alexa             tout le reste
-                     ▼                          ▼
-             oauth_server.py            account_server.py
-   (webhook Google + Alexa, OAuth)    (site : comptes, École Directe,
-                     │                    liaison Amazon, simulateur)
-                     └──────── SQLite (volume Docker) ─┘
-                                  │
-                                  ▼
-                        API École Directe
-```
-
-| Fichier | Rôle |
-| --- | --- |
-| `account_server.py` | Site web : comptes, connexion École Directe et QCM, bouton « Lier mon compte Amazon », simulateur, export et suppression. |
-| `google_assistant.py` | Couche Google : webhook Dialogflow CX/ES, compréhension des phrases en français (`/google/ask`). |
-| `build_dialogflow_agent.py` | Génère l'agent Dialogflow ES (zip à importer) à partir du modèle vocal commun. |
-| `docs/GOOGLE.md` | Guide pas à pas : clé Google, Dialogflow, app Google Home, raccourcis. |
-| `oauth_server.py` | Liaison de compte OAuth 2.0 (`/oauth/authorize`, `/oauth/token`, `/oauth/revoke`) et webhook de la skill (`/alexa`). |
-| `alexa_verify.py` | Vérification de chaque requête Alexa selon les règles d'Amazon. |
-| `amazon_link.py` | Liaison lancée depuis le site (Login with Amazon et API Skill Enablement). |
-| `application.py` | Stockage SQLite (comptes, jetons, liaisons chiffrées), logique de la skill. |
-| `alexa_speech.py` | Construction des phrases lues par Alexa. |
-| `ecole_directe.py` | Client de l'API École Directe (QCM, appareil mémorisé). |
-| `ui.py` | Gabarit HTML et feuille de style du site (sans JavaScript). |
-| `skill-package/` | Manifeste et modèle vocal fr-FR de la skill. |
-| `install.sh` | Installation (Docker, secrets, certificat interne, questions sur la skill) ; relançable sans risque. |
-| `update.sh` | Mise à jour : sauvegarde de la base, `git pull`, tests, redémarrage. |
-| `.env.example` | Modèle de configuration (le vrai `.env` n'est jamais commité). |
-| `test_*.py` | Tests automatiques (site, OAuth, vérification Alexa, phrases, client École Directe, sécurité). |
-| `CHECKLIST.md` | Suivi des fonctionnalités. |
-| `docker-compose.yml`, `Caddyfile`, `Caddyfile.router` | Déploiement Docker : Caddy HTTPS intégré, ou routeur interne derrière un proxy existant. |
-| `web.py` | Outil local de test de l'API École Directe (réponses brutes). |
-
-Technologies : Python 3.12 (serveurs HTTP de la bibliothèque standard, sans
-framework), SQLite, `cryptography`, `certifi`, `tzdata`, Docker Compose et
-Caddy. Le site n'utilise aucun JavaScript.
-
-## Sécurité
-
-- **Identifiants École Directe** : chiffrés (Fernet) avec une clé propre au
-  serveur, jamais affichés ni journalisés. L'identifiant élève provient
-  uniquement de la réponse d'École Directe, jamais d'un champ de formulaire.
-- **Mots de passe du site** : hachés avec PBKDF2-SHA256 (210 000 itérations).
-  Les jetons de session, OAuth et Alexa ne sont stockés que sous forme
-  d'empreinte.
-- **Webhook Alexa** : chaque requête est vérifiée comme l'exige Amazon
-  (signature `Signature-256`, certificat `echo-api.amazon.com` remontant à
-  une autorité de confiance, horodatage de moins de 150 secondes, identifiant
-  de la skill). Il reste fermé tant que la skill n'est pas configurée.
-- **Liaison de compte** : codes OAuth à usage unique, secret client
-  obligatoire, PKCE pour la liaison depuis le site, `state` lié à la session.
-- **Site** : aucun JavaScript, CSP stricte, jeton CSRF sur chaque formulaire,
-  cookies `HttpOnly`/`Secure`/`SameSite=Lax`, limitation de débit.
-- **Réponses au QCM** : jamais en clair. Question et réponse sont stockées
-  en HMAC-SHA256, avec une clé dérivée de `ECO_TO_ALEXA_SECRET_KEY` (absente
-  de la base) et liées au compte et à l'identifiant École Directe. Le serveur
-  ne fait que reconnaître, parmi les propositions d'École Directe, celle qui a
-  déjà été acceptée. Une réponse refusée est oubliée, et l'élève peut tout
-  effacer depuis le site (« Oublier ces réponses »).
-- **Clé Google** : `ecggh_…` aléatoire (256 bits), affichée une seule fois,
-  stockée en empreinte SHA-256, révocable et remplaçable depuis le site.
-  Sans clé valide, `/google/*` répond 401.
-- **Isolation** : chaque compte ne voit que ses données. Un compte Alexa
-  n'est lié qu'à un seul compte EC-to-Alexa.
-- **Réseau** : seuls les ports 80 et 443 du proxy sont exposés à Internet.
-  Le trajet proxy → serveur peut rester chiffré (routeur HTTPS interne).
-
-## Journaux
-
-Le service `oauth` écrit une ligne `[ec-to-ggh] …` pour chaque requête
-Google ou Alexa (acceptée, ou refusée avec la raison) et pour chaque liaison de compte,
-sans jeton, mot de passe ni donnée scolaire. Voir le guide
-`installation-serveur` pour les lire et pour le dépannage.
-
-## Limites connues
-
-- « Ok Google, parle à EC to ggh » sur une enceinte Google/Nest n'est plus
-  possible : Google a fermé les Conversational Actions en 2023. Voir les portes
-  d'entrée ci-dessus.
-- Une clé Google = un élève : chaque élève importe son propre agent Dialogflow
-  (ou met sa clé dans son app / raccourci).
-- Français (France) uniquement.
-- L'API d'École Directe n'est pas officielle : si École Directe la modifie, il
-  peut falloir mettre à jour `ecole_directe.py`.
-- Pensé pour un **compte élève** École Directe (un compte parent n'utilise
-  que le premier profil renvoyé).
-- Dialogflow attend le webhook 5 secondes au plus (Alexa 8) : si École
-  Directe est très lente, la réponse est un message d'erreur.
-
-EC-to-ggh n'est affilié ni à École Directe, ni à Google, ni à Amazon. Il ne contourne
-aucune protection : chaque réponse au QCM d'École Directe est d'abord donnée
-par l'élève, le serveur ne fait que la rejouer quand la même question revient.
-
-## Développement
+Depuis le dépôt (branche `main`) :
 
 ```bash
 python -m venv .venv
-.venv/bin/pip install -r requirements.txt        # Windows : .venv\Scripts\pip
-.venv/bin/python -m unittest discover -p "test_*.py"
+.venv/bin/pip install -r requirements.txt bandit pip-audit        # Windows : .venv\Scripts\pip
+.venv/bin/python -m unittest discover -p "test_*.py"             # 103 tests
+.venv/bin/bandit -q -r . -x ./test_*.py,./.venv
+.venv/bin/pip-audit -r requirements.txt
 ```
 
-Les tests n'effectuent aucun appel réseau : École Directe et Amazon sont
-simulés. Ils sont aussi lancés par `update.sh` avant chaque redémarrage du
-serveur. Pour lancer le site en local, mettez `ECO_TO_ALEXA_SECURE_COOKIES=0`
-et une clé `ECO_TO_ALEXA_SECRET_KEY` dans `.env`, puis lancez
-`python account_server.py` (http://127.0.0.1:8000).
+Vérifications en production (remplacer le domaine et la clé) :
 
-Suivi des fonctionnalités : [`CHECKLIST.md`](./CHECKLIST.md).
+```bash
+curl -s https://ec-to-ggh.mondomaine.fr/healthz                                   # {"status":"ok"}
+curl -s -o /dev/null -w "%{http_code}\n" "https://ec-to-ggh.mondomaine.fr/google/ask?q=aide"   # 401
+curl -sI https://ec-to-ggh.mondomaine.fr/ | grep -i -E "content-security|strict-transport|x-content-type"
+```
