@@ -1,211 +1,283 @@
-# EC-to-ggh — École Directe sur Google
+# EC-to-ggh — Configuration côté Google (« skill » Google)
 
-EC-to-ggh relie un compte **École Directe** à ton **assistant Google**. Tu lui
-demandes ton emploi du temps, tes devoirs ou tes notes, et il te répond avec
-tes vraies données École Directe.
+> **Branche de documentation.** Le code à jour est sur
+> [`main`](https://github.com/Nial-Techcom/EC-to-ggh/tree/main). L'installation
+> du serveur est sur la branche
+> [`installation-serveur`](https://github.com/Nial-Techcom/EC-to-ggh/tree/installation-serveur),
+> l'audit complet sur [`audit-system`](https://github.com/Nial-Techcom/EC-to-ggh/tree/audit-system).
 
-> « Parler à EC to ggh. »  — « Bienvenue sur ton carnet École Directe. Que veux-tu savoir ? »
-> « Mon emploi du temps demain. »
-> — « Demain, tu as 3 cours, de 8 heures 10 à 17 heures. À 8 heures 10,
-> Pratique professionnelle en salle C305… »
+Ce guide est l'équivalent, côté Google, du guide `configuration-alexa-skill`
+d'EC-to-Alexa : tout ce qu'il faut régler **chez nous** pour que l'élève
+puisse demander « mes cours », « mes notes », « mes devoirs »…
 
-Le projet fonctionne **exactement comme [EC-to-Alexa](https://github.com/Nial-Techcom/EC-to-Alexa)** :
-même site pour créer son compte et connecter École Directe, même mémoire des
-questions de sécurité (QCM), mêmes phrases, mêmes tests. Seule la porte
-d'entrée change : Google au lieu d'Alexa (Alexa reste disponible en option).
+## Sommaire
 
-## Ce qu'il faut savoir sur Google
+1. [Ce qui remplace la skill Alexa](#1-ce-qui-remplace-la-skill-alexa)
+2. [Prérequis](#2-prérequis)
+3. [Créer la clé Google sur le site](#3-créer-la-clé-google-sur-le-site)
+4. [Vérifier le serveur](#4-vérifier-le-serveur)
+5. [Agent Dialogflow (conversation)](#5-agent-dialogflow-conversation)
+6. [Parler à l'agent](#6-parler-à-lagent)
+7. [App Google Home / app Android](#7-app-google-home--app-android)
+8. [Raccourcis](#8-raccourcis)
+9. [Modifier les phrases comprises](#9-modifier-les-phrases-comprises)
+10. [Plusieurs élèves](#10-plusieurs-élèves)
+11. [Dépannage](#11-dépannage)
 
-Google a arrêté en juin 2023 les « Conversational Actions » (l'équivalent des
-skills Alexa sur « Ok Google »). EC-to-ggh propose donc trois portes d'entrée,
-toutes branchées sur le même serveur :
+---
 
-| Porte d'entrée | Conversation (« Que veux-tu savoir ? ») | Où |
+## 1. Ce qui remplace la skill Alexa
+
+Google a arrêté en juin 2023 les « Conversational Actions » : on ne peut
+plus publier l'équivalent d'une skill Alexa sur « Ok Google » ni sur les
+enceintes Google/Nest. EC-to-ggh propose donc trois portes d'entrée, toutes
+servies par le même moteur que la skill Alexa :
+
+| Alexa | EC-to-ggh | Porte d'entrée |
 | --- | --- | --- |
-| **Agent Dialogflow** (`/google/webhook`) | oui, comme la skill Alexa | simulateur Dialogflow, intégrations Dialogflow (web, Telegram, téléphonie…) |
-| **App Google Home / app Android perso** (`/google/ask`) | oui : l'app envoie la phrase, lit la réponse | ton téléphone, avec la synthèse vocale Android |
-| **Raccourci** (`/google/ask?format=text`) | une question par raccourci | routine Google Home, Raccourcis/Tasker, navigateur |
+| Skill « Mon Carnet Scolaire » (modèle vocal) | **Agent Dialogflow** généré depuis le même modèle vocal | `POST /google/webhook` |
+| Liaison de compte OAuth (Account Linking) | **Clé Google** créée sur le site | en-tête `Authorization: Bearer ecggh_…` |
+| Enceinte Echo / app Alexa | Page web Dialogflow, app Android (Google Home), raccourcis | `/google/webhook`, `/google/ask` |
 
-Le guide pas à pas est dans [`docs/GOOGLE.md`](./docs/GOOGLE.md).
-
-## Ce que tu peux demander
-
-| Tu dis | Réponse |
+| Côté Alexa (console Amazon) | Côté Google |
 | --- | --- |
-| « Parler à EC to ggh », « bonjour » | Un message d'accueil, puis il attend ta question. |
-| « mon emploi du temps », « j'ai quoi demain », « j'ai cours lundi » | Les cours du jour demandé, avec l'heure, la matière, la salle et les cours annulés. |
-| « mon prochain cours » | La matière, l'heure, la salle et le professeur. |
-| « mes devoirs », « mes devoirs pour jeudi » | Le contenu de chaque devoir, par défaut pour le prochain jour de cours. |
-| « mes prochaines évaluations », « mes contrôles » | Les contrôles annoncés dans les 14 prochains jours. |
-| « mes notes » | Les dernières notes. |
-| « mes absences » | Absences, retards et ce qui n'est pas justifié. |
-| « mes messages » | Les nouveaux messages, avec l'expéditeur et l'objet. |
-| « aide » | La liste des questions possibles. |
-| « stop » | « À bientôt. » |
+| Endpoint `https://…/alexa` | Fulfillment → Webhook `https://…/google/webhook` |
+| Invocation « mon carnet scolaire » | Agent « EC to ggh » (intent d'accueil `Accueil`) |
+| Intents `GetScheduleIntent`, `GetHomeworkIntent`… | Mêmes intents, mêmes phrases d'exemple, même slot `jour` (`@sys.date`) |
+| Skill ID, Vendor ID, Client Secret | Rien : seule la clé Google identifie l'élève |
 
-Les dates comprises : aujourd'hui, demain, après-demain, un jour de la
-semaine (« jeudi », « lundi prochain »), « le 15/12 », « le 3 janvier ».
+## 2. Prérequis
 
-## Le site web
+- Le serveur est installé et répond en HTTPS (branche `installation-serveur`).
+- Un **compte Google** (celui qui créera l'agent Dialogflow).
+- Python 3 sur la machine où tu génères l'agent (le serveur, ou un PC avec le
+  dépôt cloné : `git clone https://github.com/Nial-Techcom/EC-to-ggh.git`).
 
-Chaque élève utilise le site du serveur (par exemple `https://ec-to-ggh.mondomaine.fr`) :
+Dans les exemples : serveur `https://ec-to-ggh.mondomaine.fr`, clé
+`ecggh_XXXX`.
 
-1. **créer son compte EC-to-ggh** (e-mail et mot de passe propres au service) ;
-2. **connecter École Directe** : identifiants vérifiés puis chiffrés ; la
-   question de sécurité (QCM) s'affiche sur la page et sa réponse est
-   mémorisée **hachée**, pour y répondre seul la fois suivante ;
-3. **créer sa clé Google** : elle est affichée une seule fois et identifie
-   l'élève auprès du serveur (webhook Dialogflow, app, raccourci). Le tableau
-   de bord montre ensuite sa date de création et la dernière demande.
+## 3. Créer la clé Google sur le site
 
-Le site propose aussi « Essayer sans enceinte », « Oublier ces réponses »,
-« Révoquer l'accès de Google », l'export JSON et la suppression du compte.
+1. Ouvre `https://ec-to-ggh.mondomaine.fr`, crée ton compte (ou connecte-toi).
+2. **Étape 2 – École Directe** : identifiant et mot de passe École Directe.
+   Si École Directe pose sa question de sécurité, réponds-y sur la page : la
+   réponse est mémorisée (hachée) et réutilisée automatiquement.
+3. **Étape 3 – Google** : **Créer ma clé Google**.
+4. **Copie la clé immédiatement** (`ecggh_…`) : elle n'est **affichée qu'une
+   fois**. Le tableau de bord montre ensuite seulement sa date de création et
+   la dernière demande.
 
-## Installation rapide du serveur
+Clé perdue ou divulguée : **« Créer une nouvelle clé »** (l'ancienne est
+refusée tout de suite) ou **« Révoquer l'accès de Google »**.
 
-Même installation qu'EC-to-Alexa (Docker, Caddy ou Zoraxy, nom de domaine en HTTPS) :
+## 4. Vérifier le serveur
 
 ```bash
-git clone https://github.com/Nial-Techcom/EC-to-ggh.git
-cd EC-to-ggh
-./install.sh            # WITH_ALEXA=1 ./install.sh pour configurer aussi Alexa
+curl -s "https://ec-to-ggh.mondomaine.fr/google/ask?format=text&q=aide" -H "Authorization: Bearer ecggh_XXXX"
+# Tu peux me demander : mon emploi du temps demain, mon prochain cours, …
+curl -s "https://ec-to-ggh.mondomaine.fr/google/ask?format=text&q=mes+devoirs+pour+demain" -H "Authorization: Bearer ecggh_XXXX"
 ```
 
-Mises à jour : `./update.sh` (sauvegarde, `git pull`, tests, redémarrage).
+Sous Windows (PowerShell) :
 
-## Données conservées
-
-| Donnée | Forme dans la base |
-| --- | --- |
-| E-mail du compte EC-to-ggh | en clair (identifiant de connexion) |
-| Mot de passe du site | haché (PBKDF2-SHA256, sel aléatoire) |
-| Identifiant et mot de passe École Directe, appareil mémorisé (UUID, `cn`/`cv`) | chiffrés (Fernet) |
-| Réponses aux questions de sécurité École Directe | hachées (HMAC-SHA256 avec clé secrète) |
-| Identifiant élève École Directe | en clair (affiché sur le tableau de bord) |
-| Clé Google, jetons de session, codes OAuth, jetons Alexa, jetons CSRF | empreinte SHA-256 seulement |
-| Compte Alexa lié (`amzn1.ask.account…`), date de liaison et de dernière demande | en clair |
-| Journal d'audit (création de compte, liaisons, QCM rempli automatiquement…) | type d'événement et date, sans contenu |
-
-Les données scolaires (emploi du temps, notes, devoirs, messages) ne sont
-**jamais enregistrées** : elles sont lues à la demande auprès d'École Directe.
-La clé de chiffrement et de hachage (`ECO_TO_ALEXA_SECRET_KEY`) est dans
-`.env`, pas dans la base. Une sauvegarde de la base est faite à chaque mise à
-jour (`update.sh`, dossier `backups/`).
-
-## Architecture
-
-```
-                  Internet (HTTPS 443)
- Dialogflow · app Google Home · raccourci · navigateur ─▶ reverse proxy (Zoraxy, ou Caddy intégré)
-                                  │  certificat Let's Encrypt
-                                  ▼
-                        routeur interne (Caddy)
-                     ┌────────────┴─────────────┐
-  /google/*, /oauth/*, /alexa             tout le reste
-                     ▼                          ▼
-             oauth_server.py            account_server.py
-   (webhook Google + Alexa, OAuth)    (site : comptes, École Directe,
-                     │                    liaison Amazon, simulateur)
-                     └──────── SQLite (volume Docker) ─┘
-                                  │
-                                  ▼
-                        API École Directe
+```powershell
+Invoke-RestMethod "https://ec-to-ggh.mondomaine.fr/google/ask?format=text&q=aide" -Headers @{Authorization="Bearer ecggh_XXXX"}
 ```
 
-| Fichier | Rôle |
-| --- | --- |
-| `account_server.py` | Site web : comptes, connexion École Directe et QCM, bouton « Lier mon compte Amazon », simulateur, export et suppression. |
-| `google_assistant.py` | Couche Google : webhook Dialogflow CX/ES, compréhension des phrases en français (`/google/ask`). |
-| `build_dialogflow_agent.py` | Génère l'agent Dialogflow ES (zip à importer) à partir du modèle vocal commun. |
-| `docs/GOOGLE.md` | Guide pas à pas : clé Google, Dialogflow, app Google Home, raccourcis. |
-| `oauth_server.py` | Liaison de compte OAuth 2.0 (`/oauth/authorize`, `/oauth/token`, `/oauth/revoke`) et webhook de la skill (`/alexa`). |
-| `alexa_verify.py` | Vérification de chaque requête Alexa selon les règles d'Amazon. |
-| `amazon_link.py` | Liaison lancée depuis le site (Login with Amazon et API Skill Enablement). |
-| `application.py` | Stockage SQLite (comptes, jetons, liaisons chiffrées), logique de la skill. |
-| `alexa_speech.py` | Construction des phrases lues par Alexa. |
-| `ecole_directe.py` | Client de l'API École Directe (QCM, appareil mémorisé). |
-| `ui.py` | Gabarit HTML et feuille de style du site (sans JavaScript). |
-| `skill-package/` | Manifeste et modèle vocal fr-FR de la skill. |
-| `install.sh` | Installation (Docker, secrets, certificat interne, questions sur la skill) ; relançable sans risque. |
-| `update.sh` | Mise à jour : sauvegarde de la base, `git pull`, tests, redémarrage. |
-| `.env.example` | Modèle de configuration (le vrai `.env` n'est jamais commité). |
-| `test_*.py` | Tests automatiques (site, OAuth, vérification Alexa, phrases, client École Directe, sécurité). |
-| `CHECKLIST.md` | Suivi des fonctionnalités. |
-| `docker-compose.yml`, `Caddyfile`, `Caddyfile.router` | Déploiement Docker : Caddy HTTPS intégré, ou routeur interne derrière un proxy existant. |
-| `web.py` | Outil local de test de l'API École Directe (réponses brutes). |
+`401` = clé fausse ou révoquée. `404` = le proxy n'envoie pas `/google/*`
+au serveur (voir `installation-serveur`, §5).
 
-Technologies : Python 3.12 (serveurs HTTP de la bibliothèque standard, sans
-framework), SQLite, `cryptography`, `certifi`, `tzdata`, Docker Compose et
-Caddy. Le site n'utilise aucun JavaScript.
+## 5. Agent Dialogflow (conversation)
 
-## Sécurité
+C'est la partie qui ressemble le plus à la skill Alexa : on ouvre l'agent,
+il dit bonjour, puis répond à chaque question.
 
-- **Identifiants École Directe** : chiffrés (Fernet) avec une clé propre au
-  serveur, jamais affichés ni journalisés. L'identifiant élève provient
-  uniquement de la réponse d'École Directe, jamais d'un champ de formulaire.
-- **Mots de passe du site** : hachés avec PBKDF2-SHA256 (210 000 itérations).
-  Les jetons de session, OAuth et Alexa ne sont stockés que sous forme
-  d'empreinte.
-- **Webhook Alexa** : chaque requête est vérifiée comme l'exige Amazon
-  (signature `Signature-256`, certificat `echo-api.amazon.com` remontant à
-  une autorité de confiance, horodatage de moins de 150 secondes, identifiant
-  de la skill). Il reste fermé tant que la skill n'est pas configurée.
-- **Liaison de compte** : codes OAuth à usage unique, secret client
-  obligatoire, PKCE pour la liaison depuis le site, `state` lié à la session.
-- **Site** : aucun JavaScript, CSP stricte, jeton CSRF sur chaque formulaire,
-  cookies `HttpOnly`/`Secure`/`SameSite=Lax`, limitation de débit.
-- **Réponses au QCM** : jamais en clair. Question et réponse sont stockées
-  en HMAC-SHA256, avec une clé dérivée de `ECO_TO_ALEXA_SECRET_KEY` (absente
-  de la base) et liées au compte et à l'identifiant École Directe. Le serveur
-  ne fait que reconnaître, parmi les propositions d'École Directe, celle qui a
-  déjà été acceptée. Une réponse refusée est oubliée, et l'élève peut tout
-  effacer depuis le site (« Oublier ces réponses »).
-- **Clé Google** : `ecggh_…` aléatoire (256 bits), affichée une seule fois,
-  stockée en empreinte SHA-256, révocable et remplaçable depuis le site.
-  Sans clé valide, `/google/*` répond 401.
-- **Isolation** : chaque compte ne voit que ses données. Un compte Alexa
-  n'est lié qu'à un seul compte EC-to-Alexa.
-- **Réseau** : seuls les ports 80 et 443 du proxy sont exposés à Internet.
-  Le trajet proxy → serveur peut rester chiffré (routeur HTTPS interne).
+### 5.1 Générer l'agent
 
-## Journaux
-
-Le service `oauth` écrit une ligne `[ec-to-ggh] …` pour chaque requête
-Google ou Alexa (acceptée, ou refusée avec la raison) et pour chaque liaison de compte,
-sans jeton, mot de passe ni donnée scolaire. Voir le guide
-`installation-serveur` pour les lire et pour le dépannage.
-
-## Limites connues
-
-- « Ok Google, parle à EC to ggh » sur une enceinte Google/Nest n'est plus
-  possible : Google a fermé les Conversational Actions en 2023. Voir les portes
-  d'entrée ci-dessus.
-- Une clé Google = un élève : chaque élève importe son propre agent Dialogflow
-  (ou met sa clé dans son app / raccourci).
-- Français (France) uniquement.
-- L'API d'École Directe n'est pas officielle : si École Directe la modifie, il
-  peut falloir mettre à jour `ecole_directe.py`.
-- Pensé pour un **compte élève** École Directe (un compte parent n'utilise
-  que le premier profil renvoyé).
-- Dialogflow attend le webhook 5 secondes au plus (Alexa 8) : si École
-  Directe est très lente, la réponse est un message d'erreur.
-
-EC-to-ggh n'est affilié ni à École Directe, ni à Google, ni à Amazon. Il ne contourne
-aucune protection : chaque réponse au QCM d'École Directe est d'abord donnée
-par l'élève, le serveur ne fait que la rejouer quand la même question revient.
-
-## Développement
+Depuis le dossier du dépôt (branche `main`) :
 
 ```bash
-python -m venv .venv
-.venv/bin/pip install -r requirements.txt        # Windows : .venv\Scripts\pip
-.venv/bin/python -m unittest discover -p "test_*.py"
+python build_dialogflow_agent.py --url https://ec-to-ggh.mondomaine.fr --key ecggh_XXXX
 ```
 
-Les tests n'effectuent aucun appel réseau : École Directe et Amazon sont
-simulés. Ils sont aussi lancés par `update.sh` avant chaque redémarrage du
-serveur. Pour lancer le site en local, mettez `ECO_TO_ALEXA_SECURE_COOKIES=0`
-et une clé `ECO_TO_ALEXA_SECRET_KEY` dans `.env`, puis lancez
-`python account_server.py` (http://127.0.0.1:8000).
+Le fichier `dialogflow-agent/EC-to-ggh.zip` est créé. Il contient ta clé
+(dans la configuration du webhook) : ne le partage pas et ne le commite pas
+(le dossier est dans `.gitignore`). Sans `--key`, le zip ne contient pas de
+clé : il faudra la saisir à l'étape 5.3.
 
-Suivi des fonctionnalités : [`CHECKLIST.md`](./CHECKLIST.md).
+Contenu de l'agent :
+
+| Intent | Phrases d'exemple (extrait) | Paramètre |
+| --- | --- | --- |
+| `Accueil` (événement `WELCOME`) | « bonjour », « ouvre mon carnet scolaire » | — |
+| `GetTodayScheduleIntent` | « mon emploi du temps aujourd'hui » | — |
+| `GetTomorrowScheduleIntent` | « j'ai quoi demain » | — |
+| `GetScheduleIntent` | « mon emploi du temps {jour} » | `jour` (`@sys.date`) |
+| `GetNextClassIntent` | « mon prochain cours » | — |
+| `GetHomeworkIntent` | « mes devoirs pour {jour} » | `jour` (`@sys.date`) |
+| `GetGradesIntent` | « mes notes » | — |
+| `GetAssessmentsIntent` | « mes prochaines évaluations » | — |
+| `GetAbsencesIntent` | « mes absences » | — |
+| `GetMessagesIntent` | « mes messages » | — |
+| `HelpIntent`, `StopIntent` | « aide », « stop » | — |
+| `Default Fallback Intent` | (phrase non reconnue) | le serveur essaie de la comprendre seul |
+
+Tous les intents appellent le webhook : les réponses sont toujours calculées
+par le serveur avec les vraies données École Directe.
+
+### 5.2 Importer l'agent
+
+1. Va sur <https://dialogflow.cloud.google.com> (Dialogflow **ES**), connecte-toi.
+2. **Create agent** : nom `EC-to-ggh`, **Default language : French – fr**,
+   **Default time zone : (GMT+1:00) Europe/Paris**, **Create**. Accepte la
+   création du projet Google Cloud proposé.
+3. ⚙ (à côté du nom de l'agent) → **Export and Import** → **RESTORE FROM ZIP**
+   → choisis `EC-to-ggh.zip` → tape `RESTORE` → **Restore**.
+4. Attends la fin de l'entraînement (« Agent training completed »).
+
+### 5.3 Vérifier le webhook
+
+**Fulfillment** (menu de gauche) :
+
+| Champ | Valeur |
+| --- | --- |
+| Webhook | **Enabled** |
+| URL | `https://ec-to-ggh.mondomaine.fr/google/webhook` |
+| Basic auth | vide |
+| Headers | clé `Authorization`, valeur `Bearer ecggh_XXXX` |
+| Domains | Disable webhook for all domains |
+
+**Save**.
+
+### 5.4 Tester
+
+À droite, **Try it now** :
+
+1. `bonjour` → « Bienvenue sur ton carnet École Directe. Que veux-tu savoir ? »
+2. `mes devoirs pour demain` → la liste des devoirs.
+3. `mes notes`, `mon prochain cours`, `stop`.
+
+**DIAGNOSTIC INFO** montre la requête et la réponse du webhook. Côté
+serveur : `docker compose logs --tail=20 oauth | grep google` affiche
+`[ec-to-ggh] /google/webhook acceptée : GetHomeworkIntent`.
+
+### 5.5 Dialogflow CX (optionnel)
+
+Le même webhook accepte le format CX. Dans l'agent CX : **Manage → Webhooks
+→ Create**, URL `https://ec-to-ggh.mondomaine.fr/google/webhook`, en-tête
+`Authorization: Bearer ecggh_XXXX`. Dans chaque route, appelle le webhook
+avec un **tag** : `accueil`, `emploi_du_temps`, `demain`, `prochain_cours`,
+`devoirs`, `evaluations`, `notes`, `absences`, `messages`, `aide`, `stop`.
+Un paramètre de session `jour` (`@sys.date`) est pris en compte. Sans tag,
+le serveur comprend la phrase de l'utilisateur.
+
+## 6. Parler à l'agent
+
+- **Integrations → Web Demo** → **Enable** : une page web avec micro
+  (Chrome). Mets-la en favori ou sur l'écran d'accueil du téléphone. Ne la
+  partage pas : elle répond avec **ton** École Directe.
+- **Integrations → Telegram / Messenger / Dialogflow Phone Gateway** : selon
+  tes besoins.
+- L'intégration « Google Assistant » de Dialogflow ne fonctionne plus (arrêt
+  des Conversational Actions).
+
+## 7. App Google Home / app Android
+
+L'API Google Home (console Google Home Developer) pilote des appareils ; elle
+ne permet pas d'ajouter une commande vocale à l'assistant. Ton app peut en
+revanche faire la dictée, interroger EC-to-ggh et lire la réponse, comme une
+conversation Alexa.
+
+```
+POST https://ec-to-ggh.mondomaine.fr/google/ask
+Authorization: Bearer ecggh_XXXX
+Content-Type: application/json
+
+{"q": "mes devoirs pour jeudi"}
+```
+
+Réponse :
+
+```json
+{"question": "mes devoirs pour jeudi", "intent": "GetHomeworkIntent",
+ "text": "Pour jeudi, tu as 2 devoirs. …", "fin": true}
+```
+
+`fin` = `false` quand l'assistant attend une autre question (accueil, aide,
+phrase non comprise) : relance alors la dictée.
+
+```kotlin
+// 1. Dictée Android
+val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH)
+    .putExtra(RecognizerIntent.EXTRA_LANGUAGE, "fr-FR")
+dictation.launch(intent)
+
+// 2. Question au serveur (hors du thread principal)
+suspend fun ask(question: String): JSONObject = withContext(Dispatchers.IO) {
+    val url = URL("https://ec-to-ggh.mondomaine.fr/google/ask")
+    (url.openConnection() as HttpURLConnection).run {
+        requestMethod = "POST"
+        doOutput = true
+        setRequestProperty("Authorization", "Bearer " + BuildConfig.EC_GGH_KEY)
+        setRequestProperty("Content-Type", "application/json")
+        outputStream.write(JSONObject().put("q", question).toString().toByteArray())
+        JSONObject(inputStream.bufferedReader().readText())
+    }
+}
+
+// 3. Lecture à voix haute
+val answer = ask(question)
+tts.speak(answer.getString("text"), TextToSpeech.QUEUE_FLUSH, null, "ec-to-ggh")
+if (!answer.getBoolean("fin")) dictation.launch(intent)
+```
+
+La clé ne va pas dans le code source : `local.properties` → `BuildConfig`,
+ou saisie au premier lancement et stockage chiffré (EncryptedSharedPreferences).
+
+## 8. Raccourcis
+
+`GET /google/ask?format=text&q=<question>` renvoie seulement le texte.
+
+| Outil | Réglage |
+| --- | --- |
+| **HTTP Shortcuts** (Android) | GET `https://ec-to-ggh.mondomaine.fr/google/ask?format=text&q=mes+devoirs+pour+demain`, en-tête `Authorization: Bearer ecggh_XXXX`, réponse « lire à voix haute ». Lancer : « Ok Google, ouvre HTTP Shortcuts ». |
+| **Tasker** | Action HTTP Request (même URL et en-tête), puis Say `%http_data`. |
+| **Raccourcis** (iPhone) | « Obtenir le contenu de l'URL » (en-tête `Authorization`), puis « Énoncer le texte ». |
+| Navigateur | `…/google/ask?format=text&q=mes+notes&key=ecggh_XXXX` (la clé est alors dans l'URL : favoris et historique). |
+
+Préfère toujours l'en-tête `Authorization` au paramètre `key=` : une URL
+avec clé peut se retrouver dans un historique ou un journal.
+
+## 9. Modifier les phrases comprises
+
+Les phrases viennent de `skill-package/interactionModels/custom/fr-FR.json`
+(le modèle vocal partagé avec Alexa).
+
+1. Ajoute des phrases dans `samples` de l'intent voulu (`{jour}` pour une
+   date), sur `main`, puis commit et push.
+2. Régénère l'agent (§5.1) et réimporte-le avec **IMPORT FROM ZIP**
+   (fusion) ou **RESTORE FROM ZIP** (remplacement).
+
+Les phrases libres (`/google/ask`, intent de repli) sont comprises par
+`google_assistant.py` (`understand`) : mots-clés et dates en français.
+
+## 10. Plusieurs élèves
+
+Une clé = un compte EC-to-ggh = un École Directe.
+
+- **Dialogflow** : la clé est dans l'en-tête du webhook, donc **un agent par
+  élève** (chacun importe son zip, avec sa clé, dans son compte Google).
+- **App / raccourcis** : chaque élève met sa propre clé.
+
+## 11. Dépannage
+
+| Symptôme | Cause et solution |
+| --- | --- |
+| « Je regarde ça… » dans Dialogflow | Le webhook n'a pas répondu : Fulfillment désactivé, mauvaise URL, ou intent sans « Enable webhook call ». Regarde **DIAGNOSTIC INFO**. |
+| `Webhook call failed. Error: UNAUTHENTICATED` / 401 | En-tête `Authorization` manquant ou faux, ou clé régénérée sur le site. |
+| `Webhook call failed. Error: NOT_FOUND` / 404 | URL du webhook fausse (`/google/webhook`), ou le proxy n'envoie pas `/google/*`. |
+| `DEADLINE_EXCEEDED` | École Directe a mis plus de 5 s : réessaie. |
+| « Ton compte École Directe n'est pas connecté » | Refaire l'étape 2 du site. |
+| « question de sécurité que je ne connais pas encore » | Sur le site : « Répondre à la question de sécurité » (une seule fois par question). |
+| « Je n'ai pas compris » | Phrase hors modèle : ajoute-la (§9) ou reformule (« mes devoirs pour lundi »). |
+| La date n'est pas prise en compte | L'intent n'a pas de paramètre `jour` : utilise `GetScheduleIntent` / `GetHomeworkIntent`, ou dis la date explicitement (« jeudi », « le 15/12 »). |
