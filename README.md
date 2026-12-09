@@ -1,211 +1,392 @@
-# EC-to-ggh — École Directe sur Google
+# EC-to-ggh — Installation et maintenance du serveur
 
-EC-to-ggh relie un compte **École Directe** à ton **assistant Google**. Tu lui
-demandes ton emploi du temps, tes devoirs ou tes notes, et il te répond avec
-tes vraies données École Directe.
+> **Branche de documentation.** Le code à jour et la description du projet
+> sont sur [`main`](https://github.com/Nial-Techcom/EC-to-ggh/tree/main) :
+> c'est **toujours `main` que le serveur doit suivre**. La configuration
+> côté Google (clé, agent Dialogflow, app, raccourcis) est sur la branche
+> [`configuration-google-skill`](https://github.com/Nial-Techcom/EC-to-ggh/tree/configuration-google-skill),
+> l'audit complet sur [`audit-system`](https://github.com/Nial-Techcom/EC-to-ggh/tree/audit-system).
 
-> « Parler à EC to ggh. »  — « Bienvenue sur ton carnet École Directe. Que veux-tu savoir ? »
-> « Mon emploi du temps demain. »
-> — « Demain, tu as 3 cours, de 8 heures 10 à 17 heures. À 8 heures 10,
-> Pratique professionnelle en salle C305… »
+Exemple utilisé dans ce guide : domaine `ec-to-ggh.mondomaine.fr`, serveur
+`192.168.1.156`, Zoraxy sur une autre machine, dépôt cloné dans
+`/opt/ec-to-ggh`. Remplace par tes valeurs.
 
-Le projet fonctionne **exactement comme [EC-to-Alexa](https://github.com/Nial-Techcom/EC-to-Alexa)** :
-même site pour créer son compte et connecter École Directe, même mémoire des
-questions de sécurité (QCM), mêmes phrases, mêmes tests. Seule la porte
-d'entrée change : Google au lieu d'Alexa (Alexa reste disponible en option).
+## Sommaire
 
-## Ce qu'il faut savoir sur Google
+1. [Vue d'ensemble](#1-vue-densemble)
+2. [Prérequis](#2-prérequis)
+3. [Réseau : box et DNS](#3-réseau--box-et-dns)
+4. [Installer le serveur](#4-installer-le-serveur)
+5. [Configurer Zoraxy](#5-configurer-zoraxy)
+6. [Vérifier](#6-vérifier)
+7. [Mettre à jour](#7-mettre-à-jour)
+8. [Changer de nom de domaine](#8-changer-de-nom-de-domaine)
+9. [Changer d'IP ou de machine](#9-changer-dip-ou-de-machine)
+10. [Sauvegarder et restaurer](#10-sauvegarder-et-restaurer)
+11. [Changer les secrets](#11-changer-les-secrets)
+12. [Référence du fichier `.env`](#12-référence-du-fichier-env)
+13. [Journaux et dépannage](#13-journaux-et-dépannage)
 
-Google a arrêté en juin 2023 les « Conversational Actions » (l'équivalent des
-skills Alexa sur « Ok Google »). EC-to-ggh propose donc trois portes d'entrée,
-toutes branchées sur le même serveur :
+---
 
-| Porte d'entrée | Conversation (« Que veux-tu savoir ? ») | Où |
+## 1. Vue d'ensemble
+
+Le serveur fait tourner trois conteneurs Docker :
+
+| Service | Port interne | Rôle |
 | --- | --- | --- |
-| **Agent Dialogflow** (`/google/webhook`) | oui, comme la skill Alexa | simulateur Dialogflow, intégrations Dialogflow (web, Telegram, téléphonie…) |
-| **App Google Home / app Android perso** (`/google/ask`) | oui : l'app envoie la phrase, lit la réponse | ton téléphone, avec la synthèse vocale Android |
-| **Raccourci** (`/google/ask?format=text`) | une question par raccourci | routine Google Home, Raccourcis/Tasker, navigateur |
+| `web` | 8000 | Site : comptes, École Directe, clé Google, simulateur. |
+| `oauth` | 8001 | Portes d'entrée Google (`/google/webhook`, `/google/ask`) et, en option, Alexa (`/alexa`, `/oauth/*`). |
+| `router` **ou** `caddy` | 8443 / 8080, ou 80 / 443 | Répartit les chemins entre `web` et `oauth`. |
 
-Le guide pas à pas est dans [`docs/GOOGLE.md`](./docs/GOOGLE.md).
+Deux modes, au choix, enregistrés dans `.env` (`COMPOSE_PROFILES`) :
 
-## Ce que tu peux demander
+| Mode | Quand l'utiliser | HTTPS public assuré par |
+| --- | --- | --- |
+| **`router`** (recommandé chez soi) | Un reverse proxy (Zoraxy, Nginx Proxy Manager…) occupe déjà les ports 80/443. | Le proxy existant. Le routeur interne écoute en HTTPS sur 8443 (certificat interne) et en HTTP sur 8080. |
+| **`caddy`** | Le serveur est seul derrière la box, ou c'est un VPS. | Caddy intégré, qui obtient lui-même le certificat Let's Encrypt. |
 
-| Tu dis | Réponse |
-| --- | --- |
-| « Parler à EC to ggh », « bonjour » | Un message d'accueil, puis il attend ta question. |
-| « mon emploi du temps », « j'ai quoi demain », « j'ai cours lundi » | Les cours du jour demandé, avec l'heure, la matière, la salle et les cours annulés. |
-| « mon prochain cours » | La matière, l'heure, la salle et le professeur. |
-| « mes devoirs », « mes devoirs pour jeudi » | Le contenu de chaque devoir, par défaut pour le prochain jour de cours. |
-| « mes prochaines évaluations », « mes contrôles » | Les contrôles annoncés dans les 14 prochains jours. |
-| « mes notes » | Les dernières notes. |
-| « mes absences » | Absences, retards et ce qui n'est pas justifié. |
-| « mes messages » | Les nouveaux messages, avec l'expéditeur et l'objet. |
-| « aide » | La liste des questions possibles. |
-| « stop » | « À bientôt. » |
+```
+Dialogflow · app · raccourci · navigateur ──HTTPS 443──▶ box ──▶ Zoraxy (Let's Encrypt)
+                                                                   │ HTTPS interne, chemin intact
+                                                                   ▼
+                                                 routeur :8443 (EC-to-ggh)
+                                   ├─ /google/*, /oauth/*, /alexa ─▶ oauth :8001
+                                   └─ tout le reste ───────────────▶ web   :8000
+```
 
-Les dates comprises : aujourd'hui, demain, après-demain, un jour de la
-semaine (« jeudi », « lundi prochain »), « le 15/12 », « le 3 janvier ».
+Les données (base SQLite) sont dans le volume Docker `ec-to-ggh_ec_to_alexa_data`
+(le nom interne du volume est hérité d'EC-to-Alexa, il ne faut pas le changer).
+Les secrets sont dans `.env` (jamais dans Git).
 
-## Le site web
+## 2. Prérequis
 
-Chaque élève utilise le site du serveur (par exemple `https://ec-to-ggh.mondomaine.fr`) :
+- Une machine **Debian 12/13 ou Ubuntu** allumée en permanence (VM, conteneur
+  LXC Proxmox, Raspberry Pi 64 bits ou VPS), avec un accès `root` ou `sudo`.
+  - **Conteneur LXC Proxmox** : activer les options **nesting** et
+    **keyctl** du conteneur (Options → Features), nécessaires à Docker.
+- Un **nom de domaine** dont tu gères le DNS (Cloudflare ou autre).
+  Dialogflow n'appelle qu'un webhook **HTTPS avec un certificat valide**.
+- Une **IPv4 publique** avec les ports 80 et 443 disponibles. Chez Free,
+  vérifier que l'IPv4 n'est pas « partagée » (voir §3).
+- Un **compte Google** pour Dialogflow (guide de la branche
+  `configuration-google-skill`). Aucun compte Amazon n'est nécessaire.
 
-1. **créer son compte EC-to-ggh** (e-mail et mot de passe propres au service) ;
-2. **connecter École Directe** : identifiants vérifiés puis chiffrés ; la
-   question de sécurité (QCM) s'affiche sur la page et sa réponse est
-   mémorisée **hachée**, pour y répondre seul la fois suivante ;
-3. **créer sa clé Google** : elle est affichée une seule fois et identifie
-   l'élève auprès du serveur (webhook Dialogflow, app, raccourci). Le tableau
-   de bord montre ensuite sa date de création et la dernière demande.
+## 3. Réseau : box et DNS
 
-Le site propose aussi « Essayer sans enceinte », « Oublier ces réponses »,
-« Révoquer l'accès de Google », l'export JSON et la suppression du compte.
+### Ports à rediriger sur la box
 
-## Installation rapide du serveur
+**Seulement TCP 80 et TCP 443, vers la machine du reverse proxy.**
 
-Même installation qu'EC-to-Alexa (Docker, Caddy ou Zoraxy, nom de domaine en HTTPS) :
+| Port public | Destination | Rôle |
+| --- | --- | --- |
+| TCP 443 | IP locale de Zoraxy (ou du serveur en mode `caddy`), port 443 | Webhook Dialogflow, `/google/ask`, site. |
+| TCP 80 | même IP, port 80 | Obtention et renouvellement Let's Encrypt, redirection vers HTTPS. |
+
+Ne redirige **jamais** 8000, 8001, 8080, 8443 ni le port d'administration de
+Zoraxy.
+
+**Freebox** : Freebox OS → Paramètres de la Freebox → mode avancé →
+**Gestion des ports** → Ajouter une redirection (TCP, port 443 → IP de
+Zoraxy:443, puis 80 → IP de Zoraxy:80).
+- **IPv4 partagée** : si la plage de ports de l'abonnement exclut 80/443,
+  demande une **IPv4 full-stack** dans l'espace abonné Free, puis redémarre la
+  Freebox.
+- Le port HTTPS de l'**accès à distance** de Freebox OS ne doit pas être 443.
+- Donne une **IP fixe** (bail DHCP statique) à Zoraxy et au serveur.
+
+### DNS (Cloudflare)
+
+| Type | Nom | Contenu | Proxy |
+| --- | --- | --- | --- |
+| A | `ec-to-ggh` | IP publique de la box | **DNS only** (nuage gris) |
+
+Si tu proxifies (nuage orange), règle SSL/TLS sur **Full (strict)** et
+vérifie qu'aucune règle WAF / « Bot Fight Mode » ne bloque les serveurs de
+Google (le webhook Dialogflow vient de Google Cloud). Pas d'enregistrement
+`AAAA` tant que le 443 n'est pas ouvert en IPv6 vers le proxy.
+
+## 4. Installer le serveur
+
+### 4.1 Récupérer le code (branche `main`)
 
 ```bash
-git clone https://github.com/Nial-Techcom/EC-to-ggh.git
-cd EC-to-ggh
-./install.sh            # WITH_ALEXA=1 ./install.sh pour configurer aussi Alexa
+apt update && apt install -y git
+git clone https://github.com/Nial-Techcom/EC-to-ggh.git /opt/ec-to-ggh
+cd /opt/ec-to-ggh
+cp .env.example .env
 ```
 
-Mises à jour : `./update.sh` (sauvegarde, `git pull`, tests, redémarrage).
+### 4.2 Adapter `.env` avant la première installation
 
-## Données conservées
+Seulement en mode `router`, selon l'emplacement du proxy :
 
-| Donnée | Forme dans la base |
+| Le proxy (Zoraxy) est… | À mettre dans `.env` | Cible à donner au proxy |
+| --- | --- | --- |
+| sur **une autre machine** | `EXPOSE_ADDR=192.168.1.156` (IP du serveur) | `192.168.1.156:8443` (TLS) |
+| sur **la même machine** | `WEB_PORT=18000` (Zoraxy occupe déjà 8000) | `127.0.0.1:8443` (TLS) |
+
+### 4.3 Lancer l'installation
+
+```bash
+COMPOSE_PROFILES=router ./install.sh        # ou COMPOSE_PROFILES=caddy
+```
+
+Le script installe Docker si besoin, génère les secrets, crée le certificat
+interne du routeur (`router-tls/`), construit les images, lance les tests et
+démarre les services. Il ne pose qu'une question : le **nom de domaine**
+(`ec-to-ggh.mondomaine.fr`). Les questions Alexa n'apparaissent qu'avec
+`WITH_ALEXA=1 ./install.sh` (optionnel).
+
+À la fin, le script affiche la règle à créer dans le proxy et le bloc
+**« Google (Dialogflow) »** : adresse du site, commande pour générer l'agent,
+URL de `/google/ask`. La suite se passe dans le guide
+`configuration-google-skill`.
+
+## 5. Configurer Zoraxy
+
+1. **Certificat** : TLS / SSL certificates → ACME → certificat Let's Encrypt
+   pour `ec-to-ggh.mondomaine.fr`, avec renouvellement automatique.
+2. **Règle** : Create Proxy Rule →
+   - type **Host**, domaine `ec-to-ggh.mondomaine.fr` ;
+   - cible `192.168.1.156:8443` ;
+   - **Require TLS** : activé, **Skip Verification** : activé (certificat
+     interne auto-signé) ;
+   - **Destinations → Health-check URI** : `/healthz` ;
+   - **aucun répertoire virtuel** : Zoraxy retire le préfixe d'un répertoire
+     virtuel (`/google/webhook` arriverait en `/webhook`), le routeur interne
+     répartit lui-même les chemins.
+3. **Status → Advance Settings → Minimum TLS Version : TLS v1.2.**
+4. **Sécurité de la règle** : pas d'authentification (Basic Auth, SSO), pas de
+   captcha, pas de filtrage par pays ni de blocage des hébergeurs sur ce
+   domaine : le webhook Dialogflow vient des serveurs de Google.
+5. **Journaux d'accès** : si Zoraxy enregistre les URL complètes, les appels
+   `/google/ask?key=…` y laissent la clé Google. Préfère l'en-tête
+   `Authorization: Bearer` (voir le guide Google) ou désactive ces journaux.
+
+En mode `caddy`, cette étape n'existe pas : Caddy obtient le certificat tout
+seul dès que le DNS et les ports 80/443 pointent vers le serveur.
+
+## 6. Vérifier
+
+Sur le serveur :
+
+```bash
+cd /opt/ec-to-ggh
+docker compose ps                                     # web, oauth, router : running
+curl -sk https://192.168.1.156:8443/healthz           # {"status":"ok"}
+```
+
+Depuis l'extérieur (téléphone en 4G ou autre réseau) :
+
+```bash
+curl -s https://ec-to-ggh.mondomaine.fr/healthz
+# {"status":"ok"}                         → proxy, certificat et routeur OK
+curl -s "https://ec-to-ggh.mondomaine.fr/google/ask?q=aide"
+# {"error": "invalid_key"}                → /google arrive au service oauth (refus normal : pas de clé)
+```
+
+Puis, sur le site : créer un compte, connecter École Directe, poser une
+question dans « Essayer sans enceinte », créer la clé Google et refaire :
+
+```bash
+curl -s "https://ec-to-ggh.mondomaine.fr/google/ask?format=text&q=aide" -H "Authorization: Bearer ecggh_XXXX"
+# Tu peux me demander : …
+```
+
+## 7. Mettre à jour
+
+### Mise à jour courante
+
+```bash
+cd /opt/ec-to-ggh
+./update.sh
+```
+
+Le script :
+
+1. **sauvegarde la base** dans `backups/` (copie SQLite cohérente, les 10
+   dernières sont gardées) ;
+2. récupère la dernière version de `main` (`git pull --ff-only`) ;
+3. signale les **nouvelles variables** de `.env.example` absentes de ton
+   `.env`. Relance alors `./install.sh` pour les renseigner ;
+4. reconstruit les images et **lance les tests**. En cas d'échec, il
+   s'arrête et les services en place continuent de tourner ;
+5. redémarre les services.
+
+Les données, `.env`, les clés Google et le certificat interne sont conservés.
+
+### Installer une version précise (release)
+
+Les versions publiées sont listées dans
+[Releases](https://github.com/Nial-Techcom/EC-to-ggh/releases) :
+
+```bash
+cd /opt/ec-to-ggh
+git fetch --tags
+git checkout v1.1.0
+docker compose up -d --build
+git checkout main                      # pour reprendre les mises à jour ensuite
+```
+
+### Quand relancer `install.sh`
+
+- `update.sh` signale de nouvelles variables ;
+- tu changes le domaine, le mode (`router`/`caddy`), l'IP ou les ports ;
+- tu actives Alexa en plus (`WITH_ALEXA=1 ./install.sh`).
+
+`install.sh` est relançable sans risque : il garde toutes les valeurs déjà
+présentes.
+
+### Revenir à la version précédente
+
+```bash
+cd /opt/ec-to-ggh
+git log --oneline -5                   # repérer le commit (ou le tag) précédent
+git checkout <commit>
+docker compose up -d --build
+# si la base a été modifiée par la nouvelle version : restaurer la sauvegarde (§10)
+git checkout main
+```
+
+## 8. Changer de nom de domaine
+
+1. **DNS** : crée l'enregistrement `A` du nouveau nom (§3). Garde l'ancien
+   quelques jours.
+2. **Zoraxy** : ajoute une règle pour le nouveau nom (même cible, mêmes
+   options, §5) et obtiens son certificat.
+3. **Serveur** :
+   ```bash
+   cd /opt/ec-to-ggh
+   sed -i 's#^ECO_TO_ALEXA_PUBLIC_URL=.*#ECO_TO_ALEXA_PUBLIC_URL=https://nouveau.mondomaine.fr#' .env
+   rm -rf router-tls                       # le certificat interne sera recréé pour le nouveau nom
+   DOMAIN=nouveau.mondomaine.fr COMPOSE_PROFILES=router ./install.sh
+   ```
+4. **Google** : dans Dialogflow, **Fulfillment → Webhook → URL** :
+   `https://nouveau.mondomaine.fr/google/webhook`, **Save**. Mets aussi à
+   jour l'adresse dans l'app et les raccourcis. Les clés Google restent
+   valables, rien à recréer.
+5. **Vérifier** (§6) avec le nouveau nom, puis retire l'ancien nom de Zoraxy
+   et du DNS.
+
+## 9. Changer d'IP ou de machine
+
+### Le serveur change d'IP locale
+
+```bash
+cd /opt/ec-to-ggh
+sed -i 's/^EXPOSE_ADDR=.*/EXPOSE_ADDR=NOUVELLE_IP/' .env
+rm -rf router-tls
+COMPOSE_PROFILES=router ./install.sh
+```
+
+Puis, dans Zoraxy, mets la nouvelle cible `NOUVELLE_IP:8443`.
+
+### L'IP publique de la box change
+
+Mets à jour l'enregistrement `A` du DNS. Rien à changer sur le serveur ni
+dans Dialogflow.
+
+### Déplacer l'installation sur une autre machine
+
+1. Sur l'ancienne : `./update.sh` (crée une sauvegarde fraîche), puis copie
+   **`.env`** et le dernier fichier de **`backups/`** en lieu sûr.
+   ⚠️ Sans le `.env` d'origine (clé `ECO_TO_ALEXA_SECRET_KEY`), les liaisons
+   École Directe chiffrées et les réponses de sécurité mémorisées sont
+   inutilisables.
+2. Sur la nouvelle : §4.1, copie le `.env` sauvegardé à la place de
+   `.env.example`, adapte `EXPOSE_ADDR`, lance `COMPOSE_PROFILES=router
+   ./install.sh`, puis restaure la base (§10).
+3. Dans Zoraxy, change la cible de la règle.
+
+## 10. Sauvegarder et restaurer
+
+### Sauvegarde
+
+`./update.sh` en fait une à chaque mise à jour. Pour une sauvegarde à la
+demande, sans arrêter le service :
+
+```bash
+cd /opt/ec-to-ggh
+mkdir -p backups
+docker compose exec -T web python -c "import sqlite3,sys,tempfile; s=sqlite3.connect('/data/ec_to_alexa.sqlite3'); t=tempfile.NamedTemporaryFile(); d=sqlite3.connect(t.name); s.backup(d); d.close(); sys.stdout.buffer.write(open(t.name,'rb').read())" > "backups/ec_to_alexa-$(date +%Y%m%d-%H%M%S).sqlite3"
+```
+
+Sauvegarde aussi **`.env`** (il contient la clé de chiffrement) ailleurs que
+sur le serveur, de façon sécurisée. Les fichiers de `backups/` contiennent
+des données personnelles : garde-les privés.
+
+### Restauration
+
+```bash
+cd /opt/ec-to-ggh
+docker compose stop web oauth
+docker compose run --rm --no-deps --user root -v "$PWD/backups:/restore:ro" web sh -c '
+  rm -f /data/ec_to_alexa.sqlite3-wal /data/ec_to_alexa.sqlite3-shm &&
+  cp /restore/ec_to_alexa-AAAAMMJJ-HHMMSS.sqlite3 /data/ec_to_alexa.sqlite3 &&
+  chown appuser:appuser /data/ec_to_alexa.sqlite3'
+docker compose up -d
+```
+
+La restauration doit se faire avec le `.env` qui a servi à créer la
+sauvegarde (même `ECO_TO_ALEXA_SECRET_KEY`).
+
+## 11. Changer les secrets
+
+| Secret | Comment le changer | Conséquence |
+| --- | --- | --- |
+| Clé Google d'un élève | Sur le site : « Créer une nouvelle clé » ou « Révoquer l'accès de Google ». | L'ancienne clé est refusée immédiatement (401). Mettre la nouvelle dans Dialogflow / l'app / les raccourcis. |
+| `ECO_TO_ALEXA_SECRET_KEY` (clé de chiffrement) | Supprime la ligne, relance `./install.sh`. | **Toutes les liaisons École Directe deviennent illisibles** et les réponses de sécurité mémorisées sont perdues : chaque élève reconnecte École Directe. À ne faire qu'en cas de fuite. |
+| `ALEXA_OAUTH_CLIENT_SECRET`, `ALEXA_APP_CLIENT_SECRET` | Seulement si Alexa est activé : voir le guide d'EC-to-Alexa. | — |
+
+Ne colle jamais un secret ni une clé Google dans un ticket, un chat ou un
+dépôt Git.
+
+## 12. Référence du fichier `.env`
+
+`install.sh` le remplit. Ne le commite jamais.
+
+| Variable | Rôle |
 | --- | --- |
-| E-mail du compte EC-to-ggh | en clair (identifiant de connexion) |
-| Mot de passe du site | haché (PBKDF2-SHA256, sel aléatoire) |
-| Identifiant et mot de passe École Directe, appareil mémorisé (UUID, `cn`/`cv`) | chiffrés (Fernet) |
-| Réponses aux questions de sécurité École Directe | hachées (HMAC-SHA256 avec clé secrète) |
-| Identifiant élève École Directe | en clair (affiché sur le tableau de bord) |
-| Clé Google, jetons de session, codes OAuth, jetons Alexa, jetons CSRF | empreinte SHA-256 seulement |
-| Compte Alexa lié (`amzn1.ask.account…`), date de liaison et de dernière demande | en clair |
-| Journal d'audit (création de compte, liaisons, QCM rempli automatiquement…) | type d'événement et date, sans contenu |
+| `DOMAIN` | Domaine public (certificat Caddy, URL affichées, certificat interne). |
+| `COMPOSE_PROFILES` | `router` (derrière un proxy) ou `caddy` (HTTPS intégré). |
+| `ECO_TO_ALEXA_SECRET_KEY` | Clé Fernet de chiffrement des liaisons École Directe (et clé HMAC des réponses QCM). |
+| `ECO_TO_ALEXA_DB` | Chemin de la base dans le conteneur (`/data/ec_to_alexa.sqlite3`). |
+| `ECO_TO_ALEXA_SECURE_COOKIES` | `1` en HTTPS (défaut). `0` seulement pour un test local en HTTP. |
+| `ECO_TO_ALEXA_PUBLIC_URL` | URL publique du site : utilisée pour afficher les adresses Google sur le tableau de bord. |
+| `ECO_TO_ALEXA_TIMEZONE` | Fuseau pour « aujourd'hui » et « demain » (`Europe/Paris`). |
+| `EXPOSE_ADDR` | Adresse d'écoute des ports sur l'hôte (`127.0.0.1`, ou l'IP du serveur si le proxy est ailleurs). |
+| `WEB_PORT`, `OAUTH_PORT`, `ROUTER_PORT`, `ROUTER_TLS_PORT` | Ports sur l'hôte (8000, 8001, 8080, 8443). |
+| `ECO_TO_ALEXA_TRUSTED_PROXIES` | Proxys autorisés à transmettre l'IP réelle (réseau Docker par défaut). |
+| `ALEXA_*` | Optionnel, seulement si Alexa est activé. Vide = serveur Google uniquement (l'étape Alexa du site est masquée). |
 
-Les données scolaires (emploi du temps, notes, devoirs, messages) ne sont
-**jamais enregistrées** : elles sont lues à la demande auprès d'École Directe.
-La clé de chiffrement et de hachage (`ECO_TO_ALEXA_SECRET_KEY`) est dans
-`.env`, pas dans la base. Une sauvegarde de la base est faite à chaque mise à
-jour (`update.sh`, dossier `backups/`).
+Les noms `ECO_TO_ALEXA_*` sont gardés pour rester compatibles avec
+EC-to-Alexa (même code, même base).
 
-## Architecture
+## 13. Journaux et dépannage
 
+```bash
+cd /opt/ec-to-ggh
+docker compose ps
+docker compose logs --tail=50 oauth | grep ec-to-ggh      # requêtes Google acceptées/refusées
+docker compose logs --tail=50 web router
 ```
-                  Internet (HTTPS 443)
- Dialogflow · app Google Home · raccourci · navigateur ─▶ reverse proxy (Zoraxy, ou Caddy intégré)
-                                  │  certificat Let's Encrypt
-                                  ▼
-                        routeur interne (Caddy)
-                     ┌────────────┴─────────────┐
-  /google/*, /oauth/*, /alexa             tout le reste
-                     ▼                          ▼
-             oauth_server.py            account_server.py
-   (webhook Google + Alexa, OAuth)    (site : comptes, École Directe,
-                     │                    liaison Amazon, simulateur)
-                     └──────── SQLite (volume Docker) ─┘
-                                  │
-                                  ▼
-                        API École Directe
-```
-
-| Fichier | Rôle |
-| --- | --- |
-| `account_server.py` | Site web : comptes, connexion École Directe et QCM, bouton « Lier mon compte Amazon », simulateur, export et suppression. |
-| `google_assistant.py` | Couche Google : webhook Dialogflow CX/ES, compréhension des phrases en français (`/google/ask`). |
-| `build_dialogflow_agent.py` | Génère l'agent Dialogflow ES (zip à importer) à partir du modèle vocal commun. |
-| `docs/GOOGLE.md` | Guide pas à pas : clé Google, Dialogflow, app Google Home, raccourcis. |
-| `oauth_server.py` | Liaison de compte OAuth 2.0 (`/oauth/authorize`, `/oauth/token`, `/oauth/revoke`) et webhook de la skill (`/alexa`). |
-| `alexa_verify.py` | Vérification de chaque requête Alexa selon les règles d'Amazon. |
-| `amazon_link.py` | Liaison lancée depuis le site (Login with Amazon et API Skill Enablement). |
-| `application.py` | Stockage SQLite (comptes, jetons, liaisons chiffrées), logique de la skill. |
-| `alexa_speech.py` | Construction des phrases lues par Alexa. |
-| `ecole_directe.py` | Client de l'API École Directe (QCM, appareil mémorisé). |
-| `ui.py` | Gabarit HTML et feuille de style du site (sans JavaScript). |
-| `skill-package/` | Manifeste et modèle vocal fr-FR de la skill. |
-| `install.sh` | Installation (Docker, secrets, certificat interne, questions sur la skill) ; relançable sans risque. |
-| `update.sh` | Mise à jour : sauvegarde de la base, `git pull`, tests, redémarrage. |
-| `.env.example` | Modèle de configuration (le vrai `.env` n'est jamais commité). |
-| `test_*.py` | Tests automatiques (site, OAuth, vérification Alexa, phrases, client École Directe, sécurité). |
-| `CHECKLIST.md` | Suivi des fonctionnalités. |
-| `docker-compose.yml`, `Caddyfile`, `Caddyfile.router` | Déploiement Docker : Caddy HTTPS intégré, ou routeur interne derrière un proxy existant. |
-| `web.py` | Outil local de test de l'API École Directe (réponses brutes). |
-
-Technologies : Python 3.12 (serveurs HTTP de la bibliothèque standard, sans
-framework), SQLite, `cryptography`, `certifi`, `tzdata`, Docker Compose et
-Caddy. Le site n'utilise aucun JavaScript.
-
-## Sécurité
-
-- **Identifiants École Directe** : chiffrés (Fernet) avec une clé propre au
-  serveur, jamais affichés ni journalisés. L'identifiant élève provient
-  uniquement de la réponse d'École Directe, jamais d'un champ de formulaire.
-- **Mots de passe du site** : hachés avec PBKDF2-SHA256 (210 000 itérations).
-  Les jetons de session, OAuth et Alexa ne sont stockés que sous forme
-  d'empreinte.
-- **Webhook Alexa** : chaque requête est vérifiée comme l'exige Amazon
-  (signature `Signature-256`, certificat `echo-api.amazon.com` remontant à
-  une autorité de confiance, horodatage de moins de 150 secondes, identifiant
-  de la skill). Il reste fermé tant que la skill n'est pas configurée.
-- **Liaison de compte** : codes OAuth à usage unique, secret client
-  obligatoire, PKCE pour la liaison depuis le site, `state` lié à la session.
-- **Site** : aucun JavaScript, CSP stricte, jeton CSRF sur chaque formulaire,
-  cookies `HttpOnly`/`Secure`/`SameSite=Lax`, limitation de débit.
-- **Réponses au QCM** : jamais en clair. Question et réponse sont stockées
-  en HMAC-SHA256, avec une clé dérivée de `ECO_TO_ALEXA_SECRET_KEY` (absente
-  de la base) et liées au compte et à l'identifiant École Directe. Le serveur
-  ne fait que reconnaître, parmi les propositions d'École Directe, celle qui a
-  déjà été acceptée. Une réponse refusée est oubliée, et l'élève peut tout
-  effacer depuis le site (« Oublier ces réponses »).
-- **Clé Google** : `ecggh_…` aléatoire (256 bits), affichée une seule fois,
-  stockée en empreinte SHA-256, révocable et remplaçable depuis le site.
-  Sans clé valide, `/google/*` répond 401.
-- **Isolation** : chaque compte ne voit que ses données. Un compte Alexa
-  n'est lié qu'à un seul compte EC-to-Alexa.
-- **Réseau** : seuls les ports 80 et 443 du proxy sont exposés à Internet.
-  Le trajet proxy → serveur peut rester chiffré (routeur HTTPS interne).
-
-## Journaux
 
 Le service `oauth` écrit une ligne `[ec-to-ggh] …` pour chaque requête
-Google ou Alexa (acceptée, ou refusée avec la raison) et pour chaque liaison de compte,
-sans jeton, mot de passe ni donnée scolaire. Voir le guide
-`installation-serveur` pour les lire et pour le dépannage.
+Google (acceptée avec l'intent compris, ou refusée), sans clé ni donnée
+scolaire.
 
-## Limites connues
-
-- « Ok Google, parle à EC to ggh » sur une enceinte Google/Nest n'est plus
-  possible : Google a fermé les Conversational Actions en 2023. Voir les portes
-  d'entrée ci-dessus.
-- Une clé Google = un élève : chaque élève importe son propre agent Dialogflow
-  (ou met sa clé dans son app / raccourci).
-- Français (France) uniquement.
-- L'API d'École Directe n'est pas officielle : si École Directe la modifie, il
-  peut falloir mettre à jour `ecole_directe.py`.
-- Pensé pour un **compte élève** École Directe (un compte parent n'utilise
-  que le premier profil renvoyé).
-- Dialogflow attend le webhook 5 secondes au plus (Alexa 8) : si École
-  Directe est très lente, la réponse est un message d'erreur.
-
-EC-to-ggh n'est affilié ni à École Directe, ni à Google, ni à Amazon. Il ne contourne
-aucune protection : chaque réponse au QCM d'École Directe est d'abord donnée
-par l'élève, le serveur ne fait que la rejouer quand la même question revient.
-
-## Développement
-
-```bash
-python -m venv .venv
-.venv/bin/pip install -r requirements.txt        # Windows : .venv\Scripts\pip
-.venv/bin/python -m unittest discover -p "test_*.py"
-```
-
-Les tests n'effectuent aucun appel réseau : École Directe et Amazon sont
-simulés. Ils sont aussi lancés par `update.sh` avant chaque redémarrage du
-serveur. Pour lancer le site en local, mettez `ECO_TO_ALEXA_SECURE_COOKIES=0`
-et une clé `ECO_TO_ALEXA_SECRET_KEY` dans `.env`, puis lancez
-`python account_server.py` (http://127.0.0.1:8000).
-
-Suivi des fonctionnalités : [`CHECKLIST.md`](./CHECKLIST.md).
+| Symptôme | Cause probable et solution |
+| --- | --- |
+| `401 {"error": "invalid_key"}` | Clé Google absente, fausse, remplacée ou révoquée. Recrée-la sur le site. |
+| `404` sur `/google/...` | Le proxy n'envoie pas `/google/*` au service `oauth` : répertoire virtuel dans Zoraxy, ou ancien `Caddyfile`. Une seule règle d'hôte vers le routeur. |
+| Dialogflow répond « Je regarde ça… » et **aucune** ligne `/google/webhook` dans les journaux | La requête n'arrive pas : webhook désactivé dans Dialogflow, mauvaise URL, certificat invalide, ou filtrage (captcha, pays, hébergeurs) sur le domaine. |
+| Ligne `/google/webhook refusée : clé absente ou inconnue` | L'en-tête `Authorization: Bearer ecggh_…` manque ou est faux dans **Fulfillment → Webhook**. |
+| Dialogflow : « Webhook call failed. Error: DEADLINE_EXCEEDED » | École Directe a mis plus de 5 s à répondre. Réessaie ; si c'est fréquent, vérifie la connexion du serveur. |
+| Page Zoraxy 521 / 502 | Zoraxy ne joint pas le serveur : `EXPOSE_ADDR` resté à `127.0.0.1` alors que Zoraxy est ailleurs, mauvaise cible, ou « Require TLS » vers le port HTTP 8080 (utilise 8443). |
+| « Trop de redirections » (308) | Le Caddy HTTPS intégré tourne derrière Zoraxy : relance `COMPOSE_PROFILES=router ./install.sh`. |
+| Conflit sur le port 8000 | Zoraxy sur la même machine : `WEB_PORT=18000` dans `.env`, puis `./install.sh`. |
+| Conteneurs en boucle : « Fernet key must be 32 url-safe base64-encoded bytes » | Clé tronquée dans `.env`. Si aucune liaison n'existe encore : supprime la ligne `ECO_TO_ALEXA_SECRET_KEY=` et relance `./install.sh`. |
+| « École Directe pose une question de sécurité que je ne connais pas encore » | Normal la première fois pour chaque question : sur le site, bouton « Répondre à la question de sécurité ». La réponse est ensuite mémorisée (hachée) et remplie automatiquement. |
+| « Je n'arrive pas à joindre École Directe » | École Directe indisponible ou trop lente, ou mot de passe École Directe changé : déconnecter puis reconnecter École Directe sur le site. |
+| Le bouton « Créer ma clé Google » n'apparaît pas | École Directe n'est pas encore connecté (étape 2 du tableau de bord). |
