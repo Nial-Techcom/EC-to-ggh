@@ -418,7 +418,7 @@ class AccountHandler(BaseHTTPRequestHandler):
         if alexa_user:
             self.store.record_amazon_link(user_id, alexa_user, "site")
         self.store.audit(user_id, "amazon_linked")
-        print(f"[ec-to-alexa] compte Amazon lié depuis le site pour le compte interne {user_id}", flush=True)
+        print(f"[ec-to-ggh] compte Amazon lié depuis le site pour le compte interne {user_id}", flush=True)
         self._redirect("/dashboard?ok=amazon")
 
     def _simulate(self, user_id: int, session: str, fields: dict[str, str]) -> None:

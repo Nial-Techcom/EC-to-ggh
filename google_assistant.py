@@ -171,7 +171,7 @@ def _param_date(value: Any) -> str | None:
         if {"year", "month", "day"} <= set(value):
             try:
                 return date(int(value["year"]), int(value["month"]), int(value["day"])).isoformat()
-            except (TypeError, ValueError):
+            except (TypeError, ValueError, OverflowError):
                 return None
         value = value.get("date") or value.get("startDate")
     if isinstance(value, str) and len(value) >= 10:

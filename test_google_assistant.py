@@ -99,6 +99,13 @@ class UnderstandTests(unittest.TestCase):
             MONDAY,
         )
         self.assertEqual(name, "GetGradesIntent")
+        # Date absurde envoyée par l'agent : ignorée, pas d'erreur.
+        _, name, slots, _ = dialogflow_request(
+            {"fulfillmentInfo": {"tag": "devoirs"},
+             "sessionInfo": {"parameters": {"jour": {"year": 10**30, "month": 1, "day": 1}}}},
+            MONDAY,
+        )
+        self.assertEqual((name, slots), ("GetHomeworkIntent", {}))
 
 
 class GoogleServerTests(unittest.TestCase):
