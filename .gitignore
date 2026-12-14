@@ -8,3 +8,5 @@ router-tls/
 backups/
 # Agents Dialogflow générés (peuvent contenir une clé Google)
 dialogflow-agent/
+# Base et clé du serveur de test (dev_server.py)
+dev-data/

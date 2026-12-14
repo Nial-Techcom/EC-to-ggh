@@ -11,6 +11,8 @@
 	}
 	reverse_proxy /oauth/* oauth:8001
 	reverse_proxy /alexa oauth:8001
-	reverse_proxy /google/* oauth:8001
+	# /google/key et /google/revoke sont des formulaires du site : ils restent sur web.
+	@google path /google/ask /google/webhook /google/app /google/app/* /google/home/*
+	reverse_proxy @google oauth:8001
 	reverse_proxy web:8000
 }

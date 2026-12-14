@@ -27,6 +27,8 @@ from application import (
 )
 from amazon_link import AmazonLinkError, AmazonSkillLinker, pkce_pair
 from ecole_directe import EcoleDirecteClient, EcoleDirecteError, EcoleDirecteQcmRequired
+import google_app
+import google_home
 import ui
 
 RATE_LIMITER = SharedRateLimiter()
@@ -42,6 +44,9 @@ FLASH = {
     "alexa-off": "La liaison Alexa est révoquée. Alexa te demandera de lier ton compte à nouveau.",
     "amazon": "Ton compte Amazon est lié : la skill Mon Carnet Scolaire est activée sur tes appareils Alexa.",
     "google-off": "La clé Google est révoquée : plus aucune requête Google ne peut lire tes données.",
+    "home-test": "Notification de test envoyée : elle doit arriver dans l'app ntfy d'ici quelques secondes.",
+    "home-topic": "Nouveau canal de notification créé : abonne-toi au nouveau lien dans l'app ntfy.",
+    "home-off": "Google Home est délié : il ne peut plus lire tes données. Supprime aussi « Mon carnet » dans l'app Google Home.",
     "bye": "Session fermée.",
     "deleted": "Ton compte et toutes ses données ont été supprimés.",
 }
@@ -133,6 +138,7 @@ class AccountHandler(BaseHTTPRequestHandler):
     linker: AmazonSkillLinker | None = None
     # Étape Alexa du tableau de bord : affichée seulement si la skill est configurée.
     show_alexa: bool = True
+    home_config: google_home.GoogleHomeConfig | None = None
     oauth_client_id: str = ""
     amazon_pending = PendingAmazon()
 
@@ -200,6 +206,10 @@ class AccountHandler(BaseHTTPRequestHandler):
             "/alexa/unlink": self._unlink_alexa,
             "/google/key": self._google_key,
             "/google/revoke": self._google_revoke,
+            # Pas sous /google/home/ : ces chemins-là vont au service oauth.
+            "/maison/test": self._home_test,
+            "/maison/canal": self._home_topic,
+            "/maison/delier": self._home_unlink,
             "/simulate": self._simulate,
             "/logout": self._logout,
             "/account/delete": self._delete,
@@ -355,6 +365,29 @@ class AccountHandler(BaseHTTPRequestHandler):
         # Pas de redirection : la clé n'est montrée qu'une fois, jamais dans une URL.
         self._send(200, "text/html", self._dashboard(user_id, google_key=key))
 
+    def _home_test(self, user_id: int, session: str, fields: dict[str, str]) -> None:
+        if self.home_config is None:
+            raise ValueError("Google Home n'est pas configuré sur ce serveur.")
+        topic = self.store.ensure_google_home_settings(user_id)
+        try:
+            google_home.send_ntfy(
+                self.home_config.ntfy_server, topic, "EC to ggh",
+                "Ça marche ! Dis « Ok Google, active mes devoirs » pour recevoir tes devoirs ici.",
+            )
+        except OSError as error:
+            raise RuntimeError("Le serveur de notifications ne répond pas. Réessaie plus tard.") from error
+        self._redirect("/dashboard?ok=home-test")
+
+    def _home_topic(self, user_id: int, session: str, fields: dict[str, str]) -> None:
+        self.store.new_google_home_topic(user_id)
+        self.store.audit(user_id, "google_home_topic_changed")
+        self._redirect("/dashboard?ok=home-topic")
+
+    def _home_unlink(self, user_id: int, session: str, fields: dict[str, str]) -> None:
+        self.store.revoke_google_home(user_id)
+        self.store.audit(user_id, "google_home_unlinked")
+        self._redirect("/dashboard?ok=home-off")
+
     def _google_revoke(self, user_id: int, session: str, fields: dict[str, str]) -> None:
         self.store.revoke_google_key(user_id)
         self.store.audit(user_id, "google_key_revoked")
@@ -442,7 +475,7 @@ class AccountHandler(BaseHTTPRequestHandler):
   <h1>Ton cahier de texte, sur Google.</h1>
   <p class="lede">Relie ton compte École Directe à ton assistant Google, puis demande-lui ton
   emploi du temps, tes devoirs ou tes dernières notes.</p>
-  <p class="say">Parler à {ui.GOOGLE_INVOCATION} : mes devoirs pour demain</p>
+  <p class="say">Ok Google, ouvre {ui.esc(google_app.app_name())}</p>
 </header>
 {ui.notice(flash)}{ui.notice(error, "error")}
 <div class="two">
@@ -605,6 +638,10 @@ class AccountHandler(BaseHTTPRequestHandler):
 <li class="done"><h2>Google <span class="status">clé créée</span></h2>
   <p><strong>Copie cette clé maintenant : elle ne sera plus jamais affichée.</strong></p>
   <p class="say">{k}</p>
+  <p><strong>Sur ton téléphone</strong>, ouvre ce lien dans Chrome (Android) ou Safari (iPhone),
+  puis « Ajouter à l'écran d'accueil » / « Installer l'application » :</p>
+  <p><a class="button" href="/google/app#key={k}">Ouvrir l'app vocale avec ma clé</a></p>
+  <p class="aside">Ensuite : « Ok Google, ouvre {ui.esc(google_app.app_name())} », touche le micro et pose ta question.</p>
   <dl class="facts">
   <dt>Webhook Dialogflow</dt><dd>{ui.esc(base)}/google/webhook<br>en-tête <code>Authorization: Bearer {k}</code></dd>
   <dt>Question en texte</dt><dd>{ui.esc(base)}/google/ask?format=text&amp;q=mes+devoirs+pour+demain&amp;key={k}</dd>
@@ -620,8 +657,10 @@ class AccountHandler(BaseHTTPRequestHandler):
             step_google = f"""
 <li class="done"><h2>Google <span class="status">relié</span></h2>
   <dl class="facts"><dt>Clé créée le</dt><dd>{created}</dd><dt>Dernière demande</dt><dd>{used}</dd></dl>
-  <p>Dis à ton assistant Google :</p>
-  <p class="say">Parler à {ui.esc(ui.GOOGLE_INVOCATION)}</p>
+  <p>Sur ton téléphone (app installée) :</p>
+  <p class="say">Ok Google, ouvre {ui.esc(google_app.app_name())}</p>
+  <p class="aside">App pas encore installée ? Ouvre <a href="/google/app">{ui.esc(base)}/google/app</a>
+  sur le téléphone et colle ta clé (ou crée une nouvelle clé ici pour avoir le lien direct).</p>
   <form method="post" action="/google/key">{hidden}
     <button class="quiet" type="submit">Créer une nouvelle clé (l'ancienne ne marchera plus)</button></form>
   <form method="post" action="/google/revoke">{hidden}
@@ -630,7 +669,7 @@ class AccountHandler(BaseHTTPRequestHandler):
             step_google = f"""
 <li><h2>Google <span class="status">à relier</span></h2>
   <p>Crée ta clé Google : c'est elle qui dit au serveur quel École Directe lire quand
-  ton agent Dialogflow, ton app Google Home ou ton raccourci pose une question.</p>
+  l'app vocale de ton téléphone, ton agent Dialogflow ou ton raccourci pose une question.</p>
   <form method="post" action="/google/key">{hidden}
     <button type="submit">Créer ma clé Google</button></form></li>"""
         else:
@@ -640,6 +679,39 @@ class AccountHandler(BaseHTTPRequestHandler):
   apparaîtra ici.</p></li>"""
         if not self.show_alexa:
             step_alexa = ""
+
+        # Étape Google Home (maison connectée), seulement si le serveur est configuré.
+        step_home = ""
+        if self.home_config and info:
+            home = self.store.google_home_info(user_id)
+            topic = home["ntfy_topic"] or self.store.ensure_google_home_settings(user_id)
+            sub = google_home.ntfy_subscribe_url(self.home_config, topic)
+            phrases = "".join(
+                f'<p class="say">Ok Google, active {ui.esc(name.lower())}</p>' for _, name, _, _ in google_home.SCENES[:3]
+            )
+            if home["linked_at"]:
+                linked = datetime.fromtimestamp(int(home["linked_at"])).strftime("%d/%m/%Y à %H:%M")
+                status, link_help = "relié", f"<dl class=\"facts\"><dt>Relié le</dt><dd>{linked}</dd></dl>"
+            else:
+                status = "à relier"
+                link_help = """<p>Dans l'app <strong>Google Home</strong> : <strong>+</strong> › <strong>Appareil</strong> ›
+  <strong>Fonctionne avec Google Home</strong>, cherche <strong>[test] Mon carnet</strong>, puis connecte-toi
+  avec ton compte EC to ggh.</p>"""
+            step_home = f"""
+<li class="{'done' if home['linked_at'] else ''}"><h2>Google Home <span class="status">{status}</span></h2>
+  {link_help}
+  <p><strong>Où arrive la réponse :</strong> Google dit seulement « D'accord ». Ta réponse arrive en
+  notification dans l'app gratuite <strong>ntfy</strong> (Play Store / App Store). Dans ntfy :
+  <strong>+</strong> › nom du sujet <code>{ui.esc(topic)}</code>{'' if self.home_config.ntfy_server == 'https://ntfy.sh' else ' › « Utiliser un autre serveur » : <code>' + ui.esc(self.home_config.ntfy_server) + '</code>'}.</p>
+  <p class="aside">Lien direct : <a href="{ui.esc(sub)}">{ui.esc(sub)}</a>. Garde ce nom secret : qui le connaît
+  peut lire tes notifications.</p>
+  <form method="post" action="/maison/test">{hidden}
+    <button class="quiet" type="submit">Envoyer une notification de test</button></form>
+  <p>Ensuite, sur ton téléphone ou ton enceinte :</p>
+  {phrases}
+  <form method="post" action="/maison/canal">{hidden}
+    <button class="quiet" type="submit">Changer de canal de notification</button></form>
+  {'<form method="post" action="/maison/delier">' + hidden + '<button class="danger" type="submit">Délier Google Home</button></form>' if home['linked_at'] else ''}</li>"""
 
         # Simulateur
         options = "".join(
@@ -671,7 +743,7 @@ class AccountHandler(BaseHTTPRequestHandler):
   <p class="lede">Trois étapes, une seule fois. Ensuite, il suffit de parler.</p>
 </header>
 {ui.notice(flash)}{ui.notice(error, "error")}
-<ol class="steps">{step_account}{step_ed}{step_google}{step_alexa}</ol>
+<ol class="steps">{step_account}{step_ed}{step_google}{step_home}{step_alexa}</ol>
 {simulator}
 <section class="panel">
   <h2>Tes données</h2>
@@ -782,6 +854,7 @@ def main() -> None:
     AccountHandler.skill = AlexaSkill.from_store(store)
     AccountHandler.linker = AmazonSkillLinker.from_env(os.environ)
     AccountHandler.show_alexa = bool(os.environ.get("ALEXA_SKILL_ID", "").strip())
+    AccountHandler.home_config = google_home.config_from_env(os.environ)
     AccountHandler.oauth_client_id = os.environ.get("ALEXA_OAUTH_CLIENT_ID", "").strip()
     if AccountHandler.linker is None:
         print("Liaison Amazon depuis le site désactivée : renseignez ALEXA_APP_CLIENT_ID et ALEXA_APP_CLIENT_SECRET.")
