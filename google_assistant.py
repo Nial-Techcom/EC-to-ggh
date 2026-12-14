@@ -130,7 +130,7 @@ def understand(text: str, today: date) -> tuple[str | None, dict[str, Any]]:
         return "LaunchRequest", {}
     day = parse_day(t, today)
     slots = {"jour": {"value": day.isoformat()}} if day else {}
-    if re.search(r"\b(stop|arrete|annule|au revoir|merci c'est tout)\b", t):
+    if re.search(r"\b(stop|arrete|annule|au revoir|c'est tout|ca ira|non merci)\b", t) or t in {"merci", "merci beaucoup", "non", "rien"}:
         return "StopIntent", {}
     if re.search(r"\b(aide|help|que sais-tu|tu sais faire|quoi demander)\b", t):
         return "HelpIntent", {}

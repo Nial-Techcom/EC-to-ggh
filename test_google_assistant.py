@@ -52,6 +52,11 @@ class UnderstandTests(unittest.TestCase):
         self.assertEqual(parse_day("le 15/12", MONDAY), date(2026, 12, 15))
         self.assertIsNone(parse_day("mes notes", MONDAY))
 
+    def test_conversation_end_phrases(self):
+        for phrase in ("merci", "c'est tout", "non merci", "ça ira", "stop", "au revoir"):
+            self.assertEqual(understand(phrase, MONDAY)[0], "StopIntent", phrase)
+        self.assertEqual(understand("merci, et mes notes ?", MONDAY)[0], "GetGradesIntent")
+
     def test_intents(self):
         cases = {
             "mes notes": "GetGradesIntent",

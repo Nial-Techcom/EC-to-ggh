@@ -70,9 +70,13 @@ Le nom de l'icône (« Mon carnet ») se change dans `.env` avec
 facile à prononcer : c'est celui que tu dis après « Ok Google, ouvre ». Si
 l'app était déjà installée, réinstalle-la pour prendre le nouveau nom.
 
-**Limite :** l'Assistant ne peut pas transmettre la question à l'app : on dit
-« ouvre Mon carnet », *puis* on touche le micro (ou on utilise un raccourci de
-l'icône). La dictée a besoin d'HTTPS (sauf `http://127.0.0.1` sur le PC).
+**Conversation :** « Ok Google, ouvre Mon carnet » ouvre l'app et **le micro
+s'ouvre tout seul** : pose ta question, l'app répond à voix haute puis écoute
+la suivante. « Merci », « c'est tout », « stop » ou quelques secondes de silence
+terminent la conversation. (Case « Écouter dès l'ouverture » en bas de l'app
+pour couper ce mode.) Si le téléphone bloque la voix ou le micro sans geste de
+ta part, l'app affiche « Touche l'écran pour entendre la réponse » ou « Touche
+le micro pour parler ». La dictée a besoin d'HTTPS (sauf `http://127.0.0.1`).
 
 ## 2. Agent Dialogflow (Web Demo, Messenger, Telegram)
 

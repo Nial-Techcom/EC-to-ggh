@@ -88,7 +88,10 @@ HTML = """<!doctype html>
       <button type="button" data-q="mes messages">Messages</button>
     </div>
 
-    <p class="foot"><button id="forget" class="link" type="button">Oublier la clé sur ce téléphone</button></p>
+    <p class="foot">
+      <label class="toggle"><input id="auto" type="checkbox"> Écouter dès l'ouverture et continuer la conversation</label><br>
+      <button id="forget" class="link" type="button">Oublier la clé sur ce téléphone</button>
+    </p>
   </section>
 </main>
 <script src="/google/app/app.js"></script>
@@ -122,6 +125,8 @@ button:disabled { opacity:.6; }
 .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:14px; }
 .chips button { padding:8px 12px; background:#fff; color:var(--green); border:1px solid var(--line); font-weight:500; }
 .foot { margin-top:28px; text-align:center; }
+.toggle { display:inline-flex; gap:8px; align-items:center; color:var(--muted); font-size:14px; margin-bottom:8px; }
+.toggle input { width:auto; }
 .link { background:none; color:var(--muted); text-decoration:underline; font-weight:400; padding:4px; }
 """
 
@@ -131,8 +136,12 @@ JS = r"""
   const KEY = "ec-to-ggh-key";
   const $ = (id) => document.getElementById(id);
   const Recognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+  const AUTO = "ec-to-ggh-auto";
   let busy = false;
   let listening = false;
+  // Mode conversation : après chaque réponse, le micro se rouvre jusqu'à
+  // « stop », « merci c'est tout » ou un silence.
+  const auto = () => localStorage.getItem(AUTO) !== "0";
 
   // 1. Clé : fragment #key=… (jamais envoyé au serveur), puis localStorage.
   const hash = new URLSearchParams(location.hash.slice(1));
@@ -157,18 +166,35 @@ JS = r"""
 
   function setState(text) { $("state").textContent = text; }
 
-  // 2. Synthèse vocale française.
+  // 2. Synthèse vocale française. Renvoie false si le navigateur a refusé de
+  // parler (lecture sans geste de l'utilisateur bloquée) : on propose alors
+  // de toucher l'écran pour entendre la réponse.
   function speak(text) {
     return new Promise((resolve) => {
-      if (!("speechSynthesis" in window)) return resolve();
+      if (!("speechSynthesis" in window)) return resolve(false);
       speechSynthesis.cancel();
       const u = new SpeechSynthesisUtterance(text);
       u.lang = "fr-FR";
       const fr = speechSynthesis.getVoices().find((v) => v.lang && v.lang.startsWith("fr"));
       if (fr) u.voice = fr;
-      u.onend = u.onerror = () => resolve();
+      let started = false;
+      u.onstart = () => { started = true; };
+      u.onend = () => resolve(true);
+      u.onerror = (e) => resolve(e.error === "interrupted" || e.error === "canceled");
       speechSynthesis.speak(u);
+      setTimeout(() => { if (!started && !speechSynthesis.speaking) { speechSynthesis.cancel(); resolve(false); } }, 2500);
     });
+  }
+
+  function speakAfterTap(text, then) {
+    setState("Touche l'écran pour entendre la réponse.");
+    const once = async () => {
+      document.removeEventListener("click", once, true);
+      setState("");
+      await speak(text);
+      then();
+    };
+    document.addEventListener("click", once, true);
   }
 
   // 3. Question au serveur.
@@ -194,9 +220,13 @@ JS = r"""
       const data = await res.json();
       bubble(data.text, "bot");
       setState("");
-      await speak(data.text);
-      if (data.fin === false && Recognition) listen();
-      else setState("Touche le micro pour une autre question.");
+      const next = () => {
+        const more = data.intent !== "StopIntent" && Recognition && (data.fin === false || auto());
+        if (more) listen(true);
+        else setState("Touche le micro pour une autre question.");
+      };
+      if (await speak(data.text)) next();
+      else speakAfterTap(data.text, next);
     } catch (err) {
       bubble("Le serveur ne répond pas. Vérifie ta connexion puis réessaie.", "bot error");
       setState("");
@@ -206,7 +236,9 @@ JS = r"""
   }
 
   // 4. Dictée (Chrome Android, Safari iOS 14.5+, Edge).
-  function listen() {
+  // followUp : micro rouvert après une réponse ; un silence termine alors la
+  // conversation sans message d'erreur.
+  function listen(followUp = false) {
     if (!Recognition) {
       setState("La dictée n'est pas disponible dans ce navigateur : écris ta question.");
       $("text").focus();
@@ -227,8 +259,11 @@ JS = r"""
     };
     rec.onerror = (e) => {
       if (e.error === "not-allowed" || e.error === "service-not-allowed")
-        setState("Autorise le micro pour ce site (cadenas de la barre d'adresse).");
-      else if (e.error === "no-speech") setState("Je n'ai rien entendu. Touche le micro pour réessayer.");
+        setState(followUp || document.visibilityState !== "visible"
+          ? "Touche le micro pour parler."
+          : "Autorise le micro pour ce site (cadenas de la barre d'adresse).");
+      else if (e.error === "no-speech" || e.error === "aborted")
+        setState(followUp ? "À bientôt ! Touche le micro pour reparler." : "Je n'ai rien entendu. Touche le micro pour réessayer.");
       else setState("Dictée interrompue (" + e.error + ").");
     };
     rec.onend = () => {
@@ -248,7 +283,9 @@ JS = r"""
     $("setup-key").value = "";
     show();
   });
-  $("mic").addEventListener("click", listen);
+  $("mic").addEventListener("click", () => listen(false));
+  $("auto").checked = auto();
+  $("auto").addEventListener("change", () => localStorage.setItem(AUTO, $("auto").checked ? "1" : "0"));
   $("text-form").addEventListener("submit", (e) => {
     e.preventDefault();
     const q = $("text").value;
@@ -266,7 +303,15 @@ JS = r"""
   if (q && key()) {
     history.replaceState(null, "", location.pathname);
     ask(q);
+  } else if (key() && auto()) {
+    // « Ok Google, ouvre Mon carnet » : on écoute tout de suite.
+    setTimeout(() => listen(false), 300);
   }
+  // L'app était déjà ouverte en arrière-plan : « ouvre Mon carnet » la ramène
+  // au premier plan, on rouvre alors le micro.
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "visible" && key() && auto() && !busy && !listening) listen(false);
+  });
 
   if ("serviceWorker" in navigator) navigator.serviceWorker.register("/google/app/sw.js", { scope: "/google/app" }).catch(() => {});
 })();
@@ -275,7 +320,7 @@ JS = r"""
 # Le service worker ne met en cache que la coquille de l'app : jamais les
 # réponses de /google/ask (données scolaires).
 SW = """
-const CACHE = "ec-to-ggh-app-v1";
+const CACHE = "ec-to-ggh-app-v2";
 const SHELL = ["/google/app", "/google/app/app.css", "/google/app/app.js", "/google/app/icon.svg"];
 self.addEventListener("install", (e) => { e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL))); self.skipWaiting(); });
 self.addEventListener("activate", (e) => {
