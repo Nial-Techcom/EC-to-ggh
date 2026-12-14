@@ -96,6 +96,10 @@ déploiement.
 - [x] Compréhension des phrases en français (intents et dates) côté serveur.
 - [x] Générateur d'agent Dialogflow (`build_dialogflow_agent.py`) à partir du modèle vocal Alexa.
 - [x] Étape « Google » du tableau de bord ; étape Alexa affichée seulement si configurée.
-- [x] Routes `/google/*` dans Caddy et le routeur interne.
+- [x] Routes `/google/ask`, `/google/webhook`, `/google/app` vers `oauth` dans Caddy et le routeur interne (`/google/key` et `/google/revoke` restent sur le site).
+- [x] App vocale installable (`/google/app`, PWA) : « Ok Google, ouvre Mon carnet », dictée + lecture à voix haute, conversation continue.
+- [x] Serveur de test sans Docker (`dev_server.py`) pour essayer avec un tunnel HTTPS.
+- [x] Google Home maison connectée (`/google/home/*`) : liaison OAuth (code + refresh), scènes SYNC/QUERY/EXECUTE/DISCONNECT, réponse en notification ntfy.
+- [ ] Réponse lue à voix haute sur l'enceinte Nest (cast local) : pas encore.
 - [x] Tests automatiques (`test_google_assistant.py`, site).
 - [ ] Import de l'agent dans Dialogflow et test réel avec une clé (à faire par l'élève).

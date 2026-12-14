@@ -7,6 +7,7 @@ processus n'écoute que sur loopback sauf configuration explicite.
 from __future__ import annotations
 
 import base64
+import hmac
 import json
 import os
 import sys
@@ -25,6 +26,8 @@ from application import (
     trusted_client_address,
 )
 from google_assistant import GoogleAssistant
+import google_app
+import google_home
 import ui
 
 RATE_LIMITER = SharedRateLimiter()
@@ -90,6 +93,7 @@ class OAuthHandler(BaseHTTPRequestHandler):
     verifier: AlexaRequestVerifier | None = None
     account_url: str = "/"
     google: GoogleAssistant | None = None
+    home: google_home.GoogleHomeFulfillment | None = None
 
     # -- GET --------------------------------------------------------------
     def do_GET(self) -> None:
@@ -114,6 +118,16 @@ class OAuthHandler(BaseHTTPRequestHandler):
             return
         if parsed.path == ui.CSS_PATH:
             self._send(200, "text/css", ui.CSS.encode("utf-8"), cache=True)
+            return
+        if parsed.path == "/google/home/authorize":
+            params = {key: values[0] for key, values in parse_qs(parsed.query).items()}
+            if not self._valid_home_authorize(params):
+                self._send_json(400 if self.home else 503, {"error": "invalid_request" if self.home else "google_home_not_configured"})
+                return
+            self._send_html(200, self._home_login_page(params))
+            return
+        if parsed.path == google_app.APP_PATH or parsed.path.startswith(google_app.APP_PATH + "/"):
+            self._google_app(parsed.path)
             return
         if parsed.path != "/oauth/authorize":
             self._send_json(404, {"error": "not_found"})
@@ -150,6 +164,8 @@ class OAuthHandler(BaseHTTPRequestHandler):
                     raise ValueError("corps invalide")
                 params = {key: values[0] for key, values in parse_qs(parsed.query).items()}
                 self._google_ask(str(data.get("q") or data.get("question") or ""), params)
+            elif parsed.path.startswith("/google/home/"):
+                self._google_home(parsed.path)
             elif not parsed.path.startswith("/oauth/"):
                 self._send_json(404, {"error": "not_found"})
             elif self.oauth is None:
@@ -302,6 +318,128 @@ class OAuthHandler(BaseHTTPRequestHandler):
         else:
             self._send_json(200, result)
 
+    # -- Google Home (maison connectée) --------------------------------------
+    HOME_FIELDS = ("client_id", "redirect_uri", "state", "response_type", "scope")
+
+    def _valid_home_authorize(self, params: dict[str, str]) -> bool:
+        config = self.home.config if self.home else None
+        return (
+            config is not None
+            and params.get("response_type") in (None, "", "code")
+            and hmac.compare_digest(params.get("client_id", ""), config.client_id)
+            and params.get("redirect_uri") in config.redirect_uris
+            and bool(params.get("state"))
+            and len(params.get("state", "")) <= 1024
+        )
+
+    def _google_home(self, path: str) -> None:
+        if self.home is None:
+            self._send_json(503, {"error": "google_home_not_configured"})
+            return
+        store = self.home.store
+        if path == "/google/home/authorize":
+            fields = self._form()
+            params = {key: fields.get(key, "") for key in self.HOME_FIELDS}
+            if not self._valid_home_authorize(params):
+                self._send_json(400, {"error": "invalid_request"})
+                return
+            account_key = fields.get("email", "").strip().lower() or "missing-account"
+            if not RATE_LIMITER.allow((f"account:{account_key}",), limit=5):
+                self._send_html(429, self._home_login_page(params, "Trop d'essais. Attends une minute."))
+                return
+            try:
+                user_id = store.user_for_login(fields.get("email", ""), fields.get("password", ""))
+            except PermissionError:
+                self._send_html(401, self._home_login_page(params, "E-mail ou mot de passe incorrect."))
+                return
+            code = store.create_authorization_code(user_id, params["client_id"], params["redirect_uri"])
+            log_event("liaison Google Home : connexion acceptée, code envoyé à Google")
+            self.send_response(302)
+            self.send_header("Location", f"{params['redirect_uri']}?{urlencode({'code': code, 'state': params['state']})}")
+            self._security_headers()
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+        elif path == "/google/home/token":
+            fields = self._form()
+            try:
+                result = google_home.token_response(store, self.home.config, fields, self._client_credentials(fields))
+            except PermissionError:
+                log_event("/google/home/token refusée")
+                self._send_json(400, {"error": "invalid_grant"})
+                return
+            if fields.get("grant_type") == "authorization_code":
+                user_id = store.user_for_google_home_token(result["access_token"])
+                store.audit(user_id, "google_home_linked")
+                log_event(f"liaison Google Home enregistrée pour le compte interne {user_id}")
+            self._send_json(200, result)
+        elif path == "/google/home/fulfillment":
+            header = self.headers.get("Authorization", "")
+            token = header[7:].strip() if header.lower().startswith("bearer ") else ""
+            try:
+                user_id = store.user_for_google_home_token(token)
+            except PermissionError:
+                # 401 : Google rafraîchit alors le jeton d'accès.
+                log_event("/google/home/fulfillment refusée : jeton absent ou expiré")
+                self._send_json(401, {"error": "invalid_token"})
+                return
+            body = read_body(self, "application/json", MAX_ALEXA_BODY)
+            payload = json.loads(body.decode("utf-8", "strict"))
+            if not isinstance(payload, dict):
+                raise ValueError("corps Google Home invalide")
+            response = self.home.handle(user_id, payload)
+            intent = ((payload.get("inputs") or [{}])[0] or {}).get("intent", "?")
+            log_event(f"/google/home/fulfillment acceptée : {str(intent)[:40]}")
+            self._send_json(200, response)
+        else:
+            self._send_json(404, {"error": "not_found"})
+
+    def _home_login_page(self, params: dict[str, str], error: str = "") -> bytes:
+        hidden = "".join(
+            f'<input type="hidden" name="{key}" value="{ui.esc(params.get(key, ""))}">'
+            for key in self.HOME_FIELDS
+        )
+        body = f"""
+<header class="masthead">
+  <p class="brand">EC to ggh</p>
+  <h1>Relier Google Home à ton carnet</h1>
+  <p class="lede">« Ok Google, active mes devoirs » enverra tes devoirs, ton emploi du temps
+  ou tes notes en notification sur ton téléphone. Google ne pourra rien modifier.</p>
+</header>
+{ui.notice(error, "error") if error else ""}
+<section class="panel">
+  <h2>Connecte-toi avec ton compte EC to ggh</h2>
+  <form method="post" action="/google/home/authorize" class="stack">
+    {hidden}
+    <label>E-mail <input name="email" type="email" autocomplete="username" required></label>
+    <label>Mot de passe <input name="password" type="password" autocomplete="current-password" required></label>
+    <button type="submit">Autoriser Google Home</button>
+  </form>
+  <p class="aside">Pas encore de compte ? <a href="{ui.esc(self.account_url)}">Crée-le sur le site</a>,
+  connecte École Directe, puis relance la liaison depuis l'app Google Home.</p>
+</section>"""
+        return ui.page("Lier Google Home", body).encode("utf-8")
+
+    def _google_app(self, path: str) -> None:
+        """App vocale installable (PWA) : voir google_app.py."""
+        found = google_app.asset(path)
+        if found is None:
+            self._send_json(404, {"error": "not_found"})
+            return
+        mime, body = found
+        self.send_response(200)
+        self.send_header("Content-Type", f"{mime}; charset=utf-8" if not mime.startswith("image/png") else mime)
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("Content-Security-Policy", google_app.CSP)
+        self.send_header("Permissions-Policy", "microphone=(self)")
+        if path.endswith("/sw.js"):
+            self.send_header("Service-Worker-Allowed", google_app.APP_PATH)
+        # La page et le script changent avec les mises à jour : pas de cache long.
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
     def _google_webhook(self, query: dict[str, list[str]]) -> None:
         if self.google is None:
             self._send_json(503, {"error": "google_not_configured"})
@@ -372,7 +510,9 @@ class OAuthHandler(BaseHTTPRequestHandler):
         self.send_header("Referrer-Policy", "no-referrer")
         # Chrome applique form-action à la redirection qui suit le formulaire :
         # les hôtes Amazon doivent donc être autorisés pour terminer la liaison.
-        form_action = " ".join(["'self'"] + [f"https://{host}" for host in ALEXA_LINK_HOSTS])
+        form_action = " ".join(
+            ["'self'"] + [f"https://{host}" for host in ALEXA_LINK_HOSTS + google_home.GOOGLE_REDIRECT_HOSTS]
+        )
         self.send_header(
             "Content-Security-Policy",
             f"default-src 'none'; style-src 'self'; form-action {form_action}; "
@@ -398,6 +538,11 @@ def main() -> None:
     OAuthHandler.verifier = verifier_from_env(os.environ)
     OAuthHandler.skill = AlexaSkill.from_store(store)
     OAuthHandler.google = GoogleAssistant(OAuthHandler.skill)
+    home_config = google_home.config_from_env(os.environ)
+    if home_config:
+        OAuthHandler.home = google_home.GoogleHomeFulfillment(
+            store, OAuthHandler.google, home_config, log=log_event
+        )
     OAuthHandler.account_url = os.environ.get("ECO_TO_ALEXA_PUBLIC_URL", "").rstrip("/") + "/"
     host = os.environ.get("ECO_TO_ALEXA_HOST", "127.0.0.1")
     port = int(os.environ.get("ECO_TO_ALEXA_OAUTH_PORT", "8001"))
@@ -411,6 +556,10 @@ def main() -> None:
     if OAuthHandler.verifier is None:
         print("Webhook /alexa fermé : renseignez ALEXA_SKILL_ID (inutile pour Google).")
     print("Google : /google/webhook (Dialogflow) et /google/ask (texte) ouverts aux clés Google du site.")
+    if OAuthHandler.home:
+        print(f"Google Home : /google/home/* actif (projet {home_config.project_id}, notifications {home_config.ntfy_server}).")
+    else:
+        print("Google Home fermé : renseignez GOOGLE_HOME_PROJECT_ID, GOOGLE_HOME_CLIENT_ID et GOOGLE_HOME_CLIENT_SECRET.")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

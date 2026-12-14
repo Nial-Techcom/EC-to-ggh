@@ -185,6 +185,48 @@ class GoogleServerTests(unittest.TestCase):
         self.assertIn("Bienvenue", text)
         self.assertFalse(end)
 
+    def test_voice_app_is_served_without_key(self):
+        """L'app vocale (PWA) est publique : la clé reste dans le téléphone."""
+        with urllib.request.urlopen(self.base + "/google/app", timeout=5) as response:
+            page = response.read().decode()
+            csp = response.headers["Content-Security-Policy"]
+            self.assertIn("/google/app/manifest.webmanifest", page)
+            self.assertIn("script-src 'self'", csp)
+            self.assertNotIn("unsafe-inline", csp)
+            self.assertEqual(response.headers["Permissions-Policy"], "microphone=(self)")
+        with urllib.request.urlopen(self.base + "/google/app/manifest.webmanifest", timeout=5) as response:
+            manifest = json.loads(response.read())
+            self.assertEqual(manifest["start_url"], "/google/app")
+            self.assertTrue(manifest["shortcuts"])
+        with urllib.request.urlopen(self.base + "/google/app/sw.js", timeout=5) as response:
+            self.assertEqual(response.headers["Service-Worker-Allowed"], "/google/app")
+            self.assertNotIn("/google/ask", response.read().decode())
+        with urllib.request.urlopen(self.base + "/google/app/icon-192.png", timeout=5) as response:
+            self.assertTrue(response.read().startswith(b"\x89PNG"))
+        with self.assertRaises(urllib.error.HTTPError) as caught:
+            urllib.request.urlopen(self.base + "/google/app/../../etc/passwd", timeout=5)
+        self.assertEqual(caught.exception.code, 404)
+
+
+class RoutingTests(unittest.TestCase):
+    """Le routeur de test et les Caddyfile envoient les mêmes chemins au service oauth."""
+
+    def test_site_forms_stay_on_web(self):
+        import dev_server
+
+        for path in ("/google/key", "/google/revoke", "/dashboard", "/"):
+            self.assertEqual(dev_server.backend_port(path), dev_server.WEB_PORT, path)
+        for path in ("/google/ask?q=aide", "/google/webhook", "/google/home/token", "/google/home/authorize?state=x", "/google/app", "/google/app/app.js", "/alexa", "/oauth/token"):
+            self.assertEqual(dev_server.backend_port(path), dev_server.OAUTH_PORT, path)
+
+    def test_caddyfiles_do_not_send_key_form_to_oauth(self):
+        from pathlib import Path
+
+        for name in ("Caddyfile", "Caddyfile.router"):
+            text = Path(__file__).with_name(name).read_text()
+            self.assertNotIn("reverse_proxy /google/*", text, name)
+            self.assertIn("@google path /google/ask /google/webhook /google/app /google/app/* /google/home/*", text, name)
+
 
 if __name__ == "__main__":
     unittest.main()

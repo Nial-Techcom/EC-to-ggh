@@ -21,3 +21,5 @@ dist/
 build/
 # Certificat interne du routeur (clé privée) : jamais dans Git ni dans l'image.
 router-tls/
+# Données du serveur de test (dev_server.py)
+dev-data/

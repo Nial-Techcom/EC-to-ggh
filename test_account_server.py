@@ -153,6 +153,9 @@ class AccountSiteTests(unittest.TestCase):
         key = re.search(r"(ecggh_[A-Za-z0-9_-]+)", page).group(1)
         user_id = self.store.user_for_login("eleve@example.test", "motdepasse-solide")
         self.assertEqual(self.store.user_for_google_key(key), user_id)
+        # Lien vers l'app vocale : la clé passe dans le fragment, jamais dans la requête.
+        self.assertIn(f"/google/app#key={key}", page)
+        self.assertNotIn(f"/google/app?key=", page)
         _, page = self.get("/dashboard")
         self.assertNotIn(key, page)
         self.assertIn("Révoquer l'accès de Google", page)
@@ -160,6 +163,28 @@ class AccountSiteTests(unittest.TestCase):
         self.assertIn("clé Google est révoquée", page)
         with self.assertRaises(PermissionError):
             self.store.user_for_google_key(key)
+
+    def test_google_home_step_topic_test_and_unlink(self):
+        import google_home
+
+        config = google_home.GoogleHomeConfig("p", "c", "s", "https://ntfy.example.test")
+        sent = []
+        with patch.object(account_server.AccountHandler, "home_config", config), \
+                patch.object(google_home, "send_ntfy", lambda *args: sent.append(args)):
+            _, page = self.register()
+            self.assertNotIn("Google Home <span", page, "étape cachée tant qu'École Directe n'est pas connecté")
+            _, page = self.get("/dashboard")
+            _, page = self.post("/connect-ecole-directe", csrf=self.csrf(page),
+                                identifiant="eleve", ecole_password="secret")
+            _, page = self.post("/qcm", csrf=self.csrf(page), choix="Mars")
+            self.assertIn("Google Home <span class=\"status\">à relier</span>", page)
+            topic = re.search(r"<code>(ecggh-[A-Za-z0-9]+)</code>", page).group(1)
+            self.assertIn(f"https://ntfy.example.test/{topic}", page)
+            _, page = self.post("/maison/test", csrf=self.csrf(page))
+            self.assertIn("Notification de test envoyée", page)
+            self.assertEqual(sent[0][:2], ("https://ntfy.example.test", topic))
+            _, page = self.post("/maison/canal", csrf=self.csrf(page))
+            self.assertNotIn(f"<code>{topic}</code>", page)
 
     def test_state_changing_forms_require_csrf(self):
         self.register()

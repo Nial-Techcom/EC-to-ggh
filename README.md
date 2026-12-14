@@ -379,7 +379,7 @@ scolaire.
 | Symptôme | Cause probable et solution |
 | --- | --- |
 | `401 {"error": "invalid_key"}` | Clé Google absente, fausse, remplacée ou révoquée. Recrée-la sur le site. |
-| `404` sur `/google/...` | Le proxy n'envoie pas `/google/*` au service `oauth` : répertoire virtuel dans Zoraxy, ou ancien `Caddyfile`. Une seule règle d'hôte vers le routeur. |
+| `404` sur `/google/ask`, `/google/webhook` ou `/google/app` | Le proxy ne les envoie pas au service `oauth` : répertoire virtuel dans Zoraxy, ou ancien `Caddyfile`. Une seule règle d'hôte vers le routeur. |
 | Dialogflow répond « Je regarde ça… » et **aucune** ligne `/google/webhook` dans les journaux | La requête n'arrive pas : webhook désactivé dans Dialogflow, mauvaise URL, certificat invalide, ou filtrage (captcha, pays, hébergeurs) sur le domaine. |
 | Ligne `/google/webhook refusée : clé absente ou inconnue` | L'en-tête `Authorization: Bearer ecggh_…` manque ou est faux dans **Fulfillment → Webhook**. |
 | Dialogflow : « Webhook call failed. Error: DEADLINE_EXCEEDED » | École Directe a mis plus de 5 s à répondre. Réessaie ; si c'est fréquent, vérifie la connexion du serveur. |

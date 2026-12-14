@@ -190,6 +190,22 @@ class AccountStore:
                 last_used_at INTEGER,
                 PRIMARY KEY (user_id, question_hash)
             );
+            -- Liaison Google Home (maison connectée) : jetons OAuth donnés à
+            -- Google, empreintes SHA-256 seulement. kind = access ou refresh.
+            CREATE TABLE IF NOT EXISTS google_home_tokens (
+                token_hash TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                kind TEXT NOT NULL,
+                expires_at INTEGER NOT NULL,
+                created_at INTEGER NOT NULL
+            );
+            -- Où envoyer la réponse d'une scène Google Home : sujet ntfy
+            -- aléatoire (secret) auquel le téléphone de l'élève est abonné.
+            CREATE TABLE IF NOT EXISTS google_home_settings (
+                user_id INTEGER PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+                ntfy_topic TEXT,
+                last_used_at INTEGER
+            );
             """
         )
         try:
@@ -662,6 +678,139 @@ class AccountStore:
             self.db.execute("DELETE FROM google_keys WHERE user_id = ?", (user_id,))
             self.db.commit()
 
+    # -- Google Home (maison connectée) -------------------------------------
+    GOOGLE_HOME_ACCESS_TTL = 3600
+    GOOGLE_HOME_REFRESH_TTL = 10 * 31_536_000
+
+    def _consume_authorization_code(self, code: str, client_id: str, redirect_uri: str) -> int:
+        """Marque un code OAuth comme utilisé et renvoie son compte (usage unique)."""
+        with self._lock:
+            self.db.execute("BEGIN IMMEDIATE")
+            row = self.db.execute(
+                """
+                SELECT user_id FROM oauth_codes
+                WHERE code_hash = ? AND client_id = ? AND redirect_uri = ?
+                  AND expires_at > ? AND used = 0
+                """,
+                (self._hash_token(code), client_id, redirect_uri, int(time.time())),
+            ).fetchone()
+            updated = row and self.db.execute(
+                "UPDATE oauth_codes SET used = 1 WHERE code_hash = ? AND used = 0",
+                (self._hash_token(code),),
+            ).rowcount
+            if not row or updated != 1:
+                self.db.rollback()
+                raise PermissionError("Code OAuth invalide, expiré ou déjà utilisé.")
+            self.db.commit()
+            return int(row["user_id"])
+
+    def _new_google_home_token(self, user_id: int, kind: str, ttl: int) -> str:
+        token = secrets.token_urlsafe(32)
+        now = int(time.time())
+        self.db.execute(
+            "INSERT INTO google_home_tokens VALUES (?, ?, ?, ?, ?)",
+            (self._hash_token(token), user_id, kind, now + ttl, now),
+        )
+        return token
+
+    def google_home_tokens_for_code(
+        self, code: str, client_id: str, redirect_uri: str
+    ) -> dict[str, Any]:
+        user_id = self._consume_authorization_code(code, client_id, redirect_uri)
+        with self._lock:
+            access = self._new_google_home_token(user_id, "access", self.GOOGLE_HOME_ACCESS_TTL)
+            refresh = self._new_google_home_token(user_id, "refresh", self.GOOGLE_HOME_REFRESH_TTL)
+            self.db.commit()
+        self.ensure_google_home_settings(user_id)
+        return {
+            "token_type": "Bearer",
+            "access_token": access,
+            "refresh_token": refresh,
+            "expires_in": self.GOOGLE_HOME_ACCESS_TTL,
+        }
+
+    def google_home_refresh(self, refresh_token: str) -> dict[str, Any]:
+        user_id = self._google_home_user(refresh_token, "refresh")
+        with self._lock:
+            # Les jetons d'accès expirés de ce compte ne servent plus à rien.
+            self.db.execute(
+                "DELETE FROM google_home_tokens WHERE user_id = ? AND kind = 'access' AND expires_at <= ?",
+                (user_id, int(time.time())),
+            )
+            access = self._new_google_home_token(user_id, "access", self.GOOGLE_HOME_ACCESS_TTL)
+            self.db.commit()
+        return {"token_type": "Bearer", "access_token": access, "expires_in": self.GOOGLE_HOME_ACCESS_TTL}
+
+    def _google_home_user(self, token: str, kind: str) -> int:
+        if not token or len(token) > 128:
+            raise PermissionError("jeton Google Home invalide")
+        row = self.db.execute(
+            "SELECT user_id FROM google_home_tokens WHERE token_hash = ? AND kind = ? AND expires_at > ?",
+            (self._hash_token(token), kind, int(time.time())),
+        ).fetchone()
+        if not row:
+            raise PermissionError("jeton Google Home inconnu ou expiré")
+        return int(row["user_id"])
+
+    def user_for_google_home_token(self, access_token: str) -> int:
+        user_id = self._google_home_user(access_token, "access")
+        with self._lock:
+            self.db.execute(
+                "UPDATE google_home_settings SET last_used_at = ? WHERE user_id = ?",
+                (int(time.time()), user_id),
+            )
+            self.db.commit()
+        return user_id
+
+    def revoke_google_home(self, user_id: int) -> None:
+        """Supprime tous les jetons Google Home du compte (le sujet ntfy est gardé)."""
+        with self._lock:
+            self.db.execute("DELETE FROM google_home_tokens WHERE user_id = ?", (user_id,))
+            self.db.commit()
+
+    def revoke_google_home_token(self, token: str) -> None:
+        with self._lock:
+            self.db.execute(
+                "DELETE FROM google_home_tokens WHERE token_hash = ?", (self._hash_token(token),)
+            )
+            self.db.commit()
+
+    def ensure_google_home_settings(self, user_id: int) -> str:
+        """Sujet ntfy du compte, créé au besoin (aléatoire : il sert de secret)."""
+        row = self.db.execute(
+            "SELECT ntfy_topic FROM google_home_settings WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        if row and row["ntfy_topic"]:
+            return str(row["ntfy_topic"])
+        return self.new_google_home_topic(user_id)
+
+    def new_google_home_topic(self, user_id: int) -> str:
+        topic = "ecggh-" + secrets.token_urlsafe(18).replace("_", "").replace("-", "")[:22]
+        with self._lock:
+            self.db.execute(
+                """
+                INSERT INTO google_home_settings(user_id, ntfy_topic) VALUES (?, ?)
+                ON CONFLICT(user_id) DO UPDATE SET ntfy_topic = excluded.ntfy_topic
+                """,
+                (user_id, topic),
+            )
+            self.db.commit()
+        return topic
+
+    def google_home_info(self, user_id: int) -> dict[str, Any]:
+        settings = self.db.execute(
+            "SELECT ntfy_topic, last_used_at FROM google_home_settings WHERE user_id = ?", (user_id,)
+        ).fetchone()
+        linked = self.db.execute(
+            "SELECT MIN(created_at) AS since FROM google_home_tokens WHERE user_id = ? AND kind = 'refresh' AND expires_at > ?",
+            (user_id, int(time.time())),
+        ).fetchone()
+        return {
+            "linked_at": linked["since"] if linked and linked["since"] else None,
+            "ntfy_topic": settings["ntfy_topic"] if settings else None,
+            "last_used_at": settings["last_used_at"] if settings else None,
+        }
+
     def amazon_link(self, user_id: int) -> dict[str, Any] | None:
         row = self.db.execute(
             "SELECT alexa_user_id, source, linked_at, last_seen_at FROM amazon_links WHERE user_id = ?",
@@ -751,6 +900,7 @@ class AccountStore:
             "ecole_directe": self.ecole_directe_info(user_id),
             "amazon": self.amazon_link(user_id),
             "google": self.google_key_info(user_id),
+            "google_home": self.google_home_info(user_id),
             "qcm_answers_saved": self.qcm_answer_count(user_id),
         }
 
